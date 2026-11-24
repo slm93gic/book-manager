@@ -53,6 +53,23 @@
       <SuggestTree v-if="unclassified" :items="suggestions" :selected="suggest" @select="chooseSuggest" />
       <FolderTree v-else :key="route.path" ref="tree" :store="store" :selected-id="selectedFolder?.id ?? null" @select="choose" @drop-books="onDrop" />
       <div class="panel list">
+        <div v-if="unclassified || organized" class="dir-filter">
+          <button type="button" class="dir-trigger" @click="toggleDir">
+            <span>{{ dirLabel }}</span>
+            <span class="dir-caret">▾</span>
+          </button>
+          <template v-if="dirOpen">
+            <div class="dir-back" @click="dirOpen = false"></div>
+            <div class="dir-panel">
+              <input ref="dirSearch" v-model="dirQuery" :placeholder="unclassified ? '搜索推荐分类' : '搜索目录'" />
+              <div class="dir-options">
+                <button type="button" :class="{ on: dirIsAll }" @click="pickDirAll">{{ unclassified ? "全部" : dirRootName }}</button>
+                <button v-for="item in filteredDirs" :key="item.key" type="button" :class="{ on: item.on }" @click="pickDir(item)">{{ item.label }}</button>
+                <p v-if="!filteredDirs.length" class="muted">没有匹配的{{ unclassified ? "推荐分类" : "目录" }}</p>
+              </div>
+            </div>
+          </template>
+        </div>
         <div v-if="!(unclassified || organized)" class="row list-tools">
           <span class="muted">已选 {{ picked.size }} / {{ total }} 本</span>
           <button class="ghost" :disabled="!books.length" @click="selectPage">全选本页</button>
@@ -351,6 +368,11 @@ const sort = ref("name");
 const order = ref("asc");
 const recursive = ref(false);
 const selectedFolder = ref<FolderNode | null>(null);
+const dirOpen = ref(false);
+const dirQuery = ref("");
+const dirSearch = ref<HTMLInputElement | null>(null);
+const dirFolders = ref<FolderNode[]>([]);
+const dirRoot = ref<FolderNode | null>(null);
 const picked = ref(new Set<number>());
 const pageBox = ref<HTMLInputElement | null>(null);
 const pageChecked = computed(() => books.value.length > 0 && books.value.every((book) => picked.value.has(book.id)));
@@ -500,6 +522,8 @@ watch(() => route.path, () => {
   suggest.value = "";
   dialog.value = "";
   categoryPanel.value = false;
+  dirOpen.value = false;
+  dirQuery.value = "";
   load(1);
 });
 
@@ -558,6 +582,56 @@ function chooseSuggest(name: string) {
   suggest.value = name;
   picked.value = new Set();
   load(1);
+}
+
+const dirRootName = computed(() => dirRoot.value?.name || (organized.value ? "books" : "全部"));
+const dirIsAll = computed(() => (unclassified.value ? !suggest.value : !selectedFolder.value || selectedFolder.value.id === dirRoot.value?.id));
+const dirLabel = computed(() => {
+  if (unclassified.value) return suggest.value || "全部推荐分类";
+  if (!selectedFolder.value) return "全部目录";
+  return selectedFolder.value.name;
+});
+const filteredDirs = computed(() => {
+  const query = dirQuery.value.trim().toLowerCase();
+  if (unclassified.value) {
+    return suggestions.value
+      .filter((item) => !query || item.name.toLowerCase().includes(query))
+      .map((item) => ({ key: item.name, label: `${item.name}（${item.count}）`, on: suggest.value === item.name, suggest: item.name }));
+  }
+  return dirFolders.value
+    .filter((folder) => !query || folder.name.toLowerCase().includes(query) || folder.relative_path.toLowerCase().includes(query))
+    .map((folder) => ({ key: String(folder.id), label: folder.name, on: selectedFolder.value?.id === folder.id, folder }));
+});
+
+async function loadDirFolders() {
+  if (!organized.value) return;
+  const data = await api<{ items: FolderNode[]; root: FolderNode | null }>(`/api/folders?store=${store.value}`);
+  dirFolders.value = data.items;
+  dirRoot.value = data.root;
+}
+
+async function toggleDir() {
+  dirOpen.value = !dirOpen.value;
+  if (!dirOpen.value) return;
+  dirQuery.value = "";
+  await loadDirFolders();
+  nextTick(() => dirSearch.value?.focus());
+}
+
+function pickDirAll() {
+  dirOpen.value = false;
+  if (unclassified.value) chooseSuggest("");
+  else if (dirRoot.value) choose(dirRoot.value);
+  else {
+    selectedFolder.value = null;
+    load(1);
+  }
+}
+
+function pickDir(item: { suggest?: string; folder?: FolderNode }) {
+  dirOpen.value = false;
+  if (item.suggest !== undefined) chooseSuggest(item.suggest);
+  else if (item.folder) choose(item.folder);
 }
 
 let listRequest = 0;
