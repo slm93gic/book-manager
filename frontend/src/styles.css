@@ -350,6 +350,7 @@ a { color: inherit; }
   word-break: break-all;
 }
 .dup-page .pager { justify-content: center; margin: 4px 0 0; }
+.dup-page .pager.top { margin: 0 0 16px; }
 .lib-select {
   position: sticky;
   top: 0;

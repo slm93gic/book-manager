@@ -9,6 +9,11 @@
       <button class="danger" :disabled="!picked.size" @click="removeBooks">删除所选</button>
     </div>
     <p v-if="message" class="notice" :class="{ error }">{{ message }}</p>
+    <div v-if="groupCount" class="pager top">
+      <button class="ghost" :disabled="page <= 1" @click="load(page - 1)">上一页</button>
+      <span>第 {{ page }} 页 / 共 {{ groupCount }} 组</span>
+      <button class="ghost" :disabled="page * pageSize >= groupCount" @click="load(page + 1)">下一页</button>
+    </div>
     <p v-if="!groupCount" class="empty">没有重复图书。</p>
     <article v-for="group in groups" :key="group.label + group.books[0].id" class="panel dup-group">
       <div class="dup-head">
@@ -75,7 +80,7 @@ const groups = ref<{ label: string; count: number; books: DuplicateBook[] }[]>([
 const groupCount = ref(0);
 const bookCount = ref(0);
 const page = ref(1);
-const pageSize = 10;
+const pageSize = 20;
 const picked = ref(new Set<number>());
 const hiddenCovers = reactive<Record<number, boolean>>({});
 const detailId = ref<number | null>(null);
