@@ -72,6 +72,13 @@
             </div>
           </template>
         </div>
+        <div v-if="(listingQuery || listingSuggest) && books.length >= total" class="pager top">
+          <span class="page-total">共 {{ total }} 本</span>
+          <div class="pager-actions">
+            <button class="ghost" type="button" @click="scrollPageBottom">底部</button>
+          </div>
+        </div>
+        <Pager v-else top :page="page" :total="total" :page-size="pageSize" unit="本" @change="load" />
         <div v-if="!(unclassified || organized)" class="row list-tools">
           <span class="muted">已选 {{ picked.size }} / {{ total }} 本</span>
           <button class="ghost" :disabled="!books.length" @click="selectPage">全选本页</button>
@@ -176,13 +183,12 @@
         </table>
         <p v-if="!books.length" class="empty">这个范围里没有图书。</p>
         <div v-if="(listingQuery || listingSuggest) && books.length >= total" class="pager">
-          <span>共 {{ total }} 本</span>
+          <span class="page-total">共 {{ total }} 本</span>
+          <div class="pager-actions">
+            <button class="ghost" type="button" @click="scrollPageTop">顶部</button>
+          </div>
         </div>
-        <div v-else class="pager">
-          <button class="ghost" :disabled="page <= 1" @click="load(page - 1)">上一页</button>
-          <span>第 {{ page }} 页 / 共 {{ total }} 本</span>
-          <button class="ghost" :disabled="page * pageSize >= total" @click="load(page + 1)">下一页</button>
-        </div>
+        <Pager v-else :page="page" :total="total" :page-size="pageSize" unit="本" @change="load" />
       </div>
     </div>
     <BookDrawer :book-id="detailId" :store="store" @close="detailId = null" @saved="load(page)" />
@@ -344,8 +350,10 @@ import { computed, nextTick, onMounted, reactive, ref, watch } from "vue";
 import { useRoute } from "vue-router";
 import BookDrawer from "../components/BookDrawer.vue";
 import FolderTree from "../components/FolderTree.vue";
+import Pager from "../components/Pager.vue";
 import SuggestTree from "../components/SuggestTree.vue";
 import { api, ApiError, waitJob, type BookRow, type FolderNode } from "../api";
+import { scrollPageBottom, scrollPageTop } from "../scroll";
 
 const props = defineProps<{ unclassified?: boolean; organized?: boolean }>();
 const route = useRoute();
@@ -360,7 +368,7 @@ const books = ref<BookRow[]>([]);
 const hiddenCovers = reactive<Record<number, boolean>>({});
 const total = ref(0);
 const page = ref(1);
-const pageSize = 40;
+const pageSize = 100;
 const listingQuery = ref("");
 const listingSuggest = ref("");
 const q = ref("");

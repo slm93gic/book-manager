@@ -31,16 +31,13 @@
       <a :href="`/api/jobs/${job.id}/errors`" target="_blank">导出失败明细</a>
       </div>
     </article>
-    <div v-if="total" class="pager">
-      <button class="ghost" :disabled="page <= 1" @click="load(page - 1)">上一页</button>
-      <span>第 {{ page }} 页 / 共 {{ total }} 个</span>
-      <button class="ghost" :disabled="page * pageSize >= total" @click="load(page + 1)">下一页</button>
-    </div>
+    <Pager v-if="total" :page="page" :total="total" :page-size="pageSize" unit="个" @change="load" />
   </section>
 </template>
 
 <script setup lang="ts">
 import { onMounted, onUnmounted, ref } from "vue";
+import Pager from "../components/Pager.vue";
 import { api, ApiError, type Job } from "../api";
 
 const jobs = ref<Job[]>([]);

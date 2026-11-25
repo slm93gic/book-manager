@@ -9,11 +9,7 @@
       <button class="danger" :disabled="!picked.size" @click="removeBooks">删除所选</button>
     </div>
     <p v-if="message" class="notice" :class="{ error }">{{ message }}</p>
-    <div v-if="groupCount" class="pager top">
-      <button class="ghost" :disabled="page <= 1" @click="load(page - 1)">上一页</button>
-      <span>第 {{ page }} 页 / 共 {{ groupCount }} 组</span>
-      <button class="ghost" :disabled="page * pageSize >= groupCount" @click="load(page + 1)">下一页</button>
-    </div>
+    <Pager v-if="groupCount" top :page="page" :total="groupCount" :page-size="pageSize" unit="组" @change="load" />
     <p v-if="!groupCount" class="empty">没有重复图书。</p>
     <article v-for="group in groups" :key="group.label + group.books[0].id" class="panel dup-group">
       <div class="dup-head">
@@ -59,11 +55,7 @@
         </article>
       </div>
     </article>
-    <div v-if="groupCount" class="pager">
-      <button class="ghost" :disabled="page <= 1" @click="load(page - 1)">上一页</button>
-      <span>第 {{ page }} 页 / 共 {{ groupCount }} 组</span>
-      <button class="ghost" :disabled="page * pageSize >= groupCount" @click="load(page + 1)">下一页</button>
-    </div>
+    <Pager v-if="groupCount" :page="page" :total="groupCount" :page-size="pageSize" unit="组" @change="load" />
     <BookDrawer :book-id="detailId" :store="store" @close="detailId = null" @saved="load" />
   </section>
 </template>
@@ -71,6 +63,7 @@
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref, watch } from "vue";
 import BookDrawer from "../components/BookDrawer.vue";
+import Pager from "../components/Pager.vue";
 import { api, ApiError, waitJob } from "../api";
 
 const props = defineProps<{ organized?: boolean }>();
@@ -138,6 +131,10 @@ function bookFormat(book: DuplicateBook) {
 function selectDefaultCopies(list: { books: DuplicateBook[] }[]) {
   const next = new Set<number>();
   for (const group of list) {
+    if (group.books.every((book) => !hasFormat(book.primary_format))) {
+      for (const book of group.books) next.add(book.id);
+      continue;
+    }
     const ranked = [...group.books].sort((a, b) => {
       const rank = (book: DuplicateBook) => {
         const format = bookFormat(book);
