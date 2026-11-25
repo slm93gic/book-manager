@@ -42,6 +42,8 @@
           <summary class="ghost">更多</summary>
           <div class="more-menu">
             <button class="ghost" @click="runMore(() => load(1))">查询</button>
+            <button class="ghost" :disabled="!selectedFolder" @click="runMore(renameFolder)">重命名</button>
+            <button class="danger" :disabled="!selectedFolder" @click="runMore(removeFolder)">清除空文件夹</button>
             <button class="ghost" @click="runMore(scan)">扫描书库</button>
             <button class="danger" @click="runMore(clearRecords)">清空扫描记录</button>
           </div>
@@ -1143,10 +1145,18 @@ async function move(ids: number[], target: string, confirmed = false) {
 }
 
 async function renameFolder() {
-  const name = window.prompt("新的目录名", selectedFolder.value?.name || "");
-  if (!name || !selectedFolder.value) return;
-  await act(() => api(`/api/folders/${selectedFolder.value!.id}?store=${store.value}`, { method: "PATCH", body: JSON.stringify({ name }) }));
-  await tree.value?.reload();
+  const current = selectedFolder.value;
+  const name = window.prompt("新的目录名", current?.name || "");
+  if (!name || !current || name === current.name) return;
+  await act(async () => {
+    const updated = await api<FolderNode>(`/api/folders/${current.id}?store=${store.value}`, {
+      method: "PATCH",
+      body: JSON.stringify({ name }),
+    });
+    selectedFolder.value = { ...current, name: updated.name || name, relative_path: updated.relative_path || current.relative_path };
+    message.value = `已重命名为「${selectedFolder.value.name}」`;
+  });
+  if (!error.value) await tree.value?.reload();
 }
 
 async function markClassified() {
@@ -1162,10 +1172,16 @@ async function markClassified() {
 }
 
 async function removeFolder() {
-  if (!selectedFolder.value) return;
-  await act(() => api(`/api/folders/${selectedFolder.value!.id}?store=${store.value}`, { method: "DELETE" }));
-  selectedFolder.value = null;
+  const current = selectedFolder.value;
+  if (!current) return;
+  await act(async () => {
+    await api(`/api/folders/${current.id}?store=${store.value}`, { method: "DELETE" });
+    message.value = `已删除空文件夹「${current.name}」`;
+  });
+  if (error.value) return;
+  if (selectedFolder.value?.id === current.id) selectedFolder.value = null;
   await tree.value?.reload();
+  await load(1);
 }
 
 async function scan() {
