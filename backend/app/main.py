@@ -315,8 +315,6 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
 
     @app.post("/api/books/rename-titles")
     def rename_titles(body: DeleteBooksBody, request: Request):
-        if request.app.state.core.jobs.busy():
-            raise HTTPException(409, "有任务正在运行，请先在任务页暂停或取消对应任务再重命名")
         try:
             return rename_marked_books(active_db(request), body.book_ids)
         except ValueError as exc:
@@ -324,8 +322,6 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
 
     @app.post("/api/books/strip-number-titles")
     def strip_number_titles(body: DeleteBooksBody, request: Request):
-        if request.app.state.core.jobs.busy():
-            raise HTTPException(409, "有任务正在运行，请先在任务页暂停或取消对应任务再重命名")
         try:
             return rename_leading_numbers(active_db(request), body.book_ids)
         except ValueError as exc:

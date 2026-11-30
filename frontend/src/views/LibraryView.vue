@@ -29,7 +29,7 @@
         <span class="spacer"></span>
         <button class="primary" :disabled="blocked || !picked.size" @click="askMove">移动到…{{ picked.size ? `（${picked.size}）` : "" }}</button>
         <button class="danger" :disabled="blocked || !picked.size" @click="removeBooks">删除所选</button>
-        <button class="danger" :disabled="blocked || !picked.size" @click="renamePicked">{{ busy ? "处理中…" : "重命名标记" }}</button>
+        <button class="danger" :disabled="!picked.size" @click="renamePicked">重命名标记</button>
         <button class="ghost" :disabled="blocked" @click="scan">{{ scanLabel }}</button>
         <button class="danger" :disabled="blocked" @click="clearRecords">清空扫描记录</button>
       </div>
@@ -130,8 +130,8 @@
                 <button class="book-title" :class="{ bad: book.title_issue === 'brackets' }" :title="book.title || '未命名'" @click.stop="detailId = book.id">{{ book.title || "未命名" }}</button>
                 <span v-if="book.name_conflict" class="mark">同名</span>
                 <span v-if="book.title_issue === 'brackets'" class="mark bad">《》</span>
-                <button v-if="book.title_issue === 'brackets'" type="button" class="rename-one" :disabled="blocked" :title="`改为「${book.title_suggestion}」`" @click.stop="renameMarked([book])">重命名</button>
-                <button v-if="stripLeadingNumber(book.title)" type="button" class="rename-one" :disabled="blocked" :title="`改为「${stripLeadingNumber(book.title)}」`" @click.stop="stripNumberTitle(book)">去数字</button>
+                <button v-if="book.title_issue === 'brackets'" type="button" class="rename-one" :disabled="renaming.has(book.id)" :title="`改为「${book.title_suggestion}」`" @click.stop="renameMarked([book])">重命名</button>
+                <button v-if="stripLeadingNumber(book.title)" type="button" class="rename-one" :disabled="renaming.has(book.id)" :title="`改为「${stripLeadingNumber(book.title)}」`" @click.stop="stripNumberTitle(book)">去数字</button>
               </span>
             </article>
           </div>
@@ -174,7 +174,7 @@
                 <button class="book-title" :class="{ bad: book.title_issue === 'brackets' }" @click="detailId = book.id">{{ book.title || "未命名" }}</button>
                 <span v-if="book.name_conflict" class="mark">同名</span>
                 <span v-if="book.title_issue === 'brackets'" class="mark bad">《》</span>
-                <button v-if="book.title_issue === 'brackets'" type="button" class="rename-one" :disabled="blocked" :title="`改为「${book.title_suggestion}」`" @click="renameMarked([book])">重命名</button>
+                <button v-if="book.title_issue === 'brackets'" type="button" class="rename-one" :disabled="renaming.has(book.id)" :title="`改为「${book.title_suggestion}」`" @click="renameMarked([book])">重命名</button>
                 <div class="muted" v-if="book.series">{{ book.series }} #{{ book.series_index }}</div>
               </td>
               <td class="clip">{{ book.authors_text || "—" }}</td>
@@ -400,6 +400,7 @@ const error = ref(false);
 const listLoading = ref(false);
 const busy = ref(false);
 const blocked = computed(() => listLoading.value || busy.value);
+const renaming = ref(new Set<number>());
 function bookFormats(book: { formats?: string[]; primary_format?: string | null }) {
   const listed = (book.formats || []).map((item) => item.replace(/^\./, "").trim().toLowerCase()).filter(Boolean);
   if (listed.length) return listed;
@@ -667,11 +668,11 @@ function pickDir(item: { suggest?: string; folder?: FolderNode }) {
 
 let listRequest = 0;
 
-async function load(next = page.value) {
+async function load(next = page.value, quiet = false) {
   const request = ++listRequest;
   const wanted = store.value;
   page.value = next;
-  listLoading.value = true;
+  if (!quiet) listLoading.value = true;
   try {
     const data = await api<{ items: BookRow[]; total: number; suggestions?: { name: string; count: number }[] }>(`/api/books?${queryParams(page.value)}`);
     if (request !== listRequest || store.value !== wanted) return;
@@ -695,7 +696,7 @@ async function load(next = page.value) {
     message.value = err instanceof ApiError ? err.message : "查询失败";
     error.value = true;
   } finally {
-    if (request === listRequest) listLoading.value = false;
+    if (request === listRequest && !quiet) listLoading.value = false;
   }
 }
 
@@ -838,13 +839,34 @@ async function writeTags() {
   });
 }
 
+function markRenaming(ids: number[], on: boolean) {
+  const next = new Set(renaming.value);
+  for (const id of ids) {
+    if (on) next.add(id);
+    else next.delete(id);
+  }
+  renaming.value = next;
+}
+
+function patchBookTitles(updates: { id: number; title: string }[]) {
+  if (!updates.length) return;
+  const map = new Map(updates.map((item) => [item.id, item.title]));
+  books.value = books.value.map((book) => {
+    const title = map.get(book.id);
+    if (title === undefined) return book;
+    return { ...book, title, title_issue: "", title_suggestion: "" };
+  });
+}
+
 async function renamePicked() {
   if (!picked.value.size) return;
   if (!window.confirm(`检查选中的 ${picked.value.size} 本，把书名含《》的改掉，并回写电子书源数据（不改文件夹和文件名）？`)) return;
-  await act(async () => {
+  const ids = [...picked.value];
+  markRenaming(ids, true);
+  try {
     const result = await api<{ renamed: number; written: number; failed: { error: string }[] }>(`/api/books/rename-titles?store=${store.value}`, {
       method: "POST",
-      body: JSON.stringify({ book_ids: [...picked.value] }),
+      body: JSON.stringify({ book_ids: ids }),
     });
     const failed = result.failed?.length || 0;
     if (!result.renamed && !result.written && !failed) {
@@ -856,14 +878,20 @@ async function renamePicked() {
       ? `已改 ${result.renamed} 本，回写 ${result.written} 本，失败 ${failed} 本`
       : `已改 ${result.renamed} 本，并回写 ${result.written} 本`;
     error.value = failed > 0;
-  });
-  await load(page.value);
+    void load(page.value, true);
+  } catch (err) {
+    message.value = err instanceof ApiError ? err.message : "重命名失败";
+    error.value = true;
+  } finally {
+    markRenaming(ids, false);
+  }
 }
 
 async function stripNumberTitle(book: BookRow) {
   const next = stripLeadingNumber(book.title);
-  if (!next) return;
-  await act(async () => {
+  if (!next || renaming.value.has(book.id)) return;
+  markRenaming([book.id], true);
+  try {
     const result = await api<{ renamed: number; written: number; failed: { error: string }[] }>(`/api/books/strip-number-titles?store=${store.value}`, {
       method: "POST",
       body: JSON.stringify({ book_ids: [book.id] }),
@@ -873,8 +901,13 @@ async function stripNumberTitle(book: BookRow) {
       ? `已改 ${result.renamed} 本，回写 ${result.written} 本，失败 ${failed} 本`
       : `已改为「${next}」，并回写书名`;
     error.value = failed > 0;
-  });
-  await load(page.value);
+    if (result.renamed) patchBookTitles([{ id: book.id, title: next }]);
+  } catch (err) {
+    message.value = err instanceof ApiError ? err.message : "重命名失败";
+    error.value = true;
+  } finally {
+    markRenaming([book.id], false);
+  }
 }
 
 function stripLeadingNumber(title: string) {
@@ -892,17 +925,23 @@ function stripLeadingNumber(title: string) {
 }
 
 async function renameMarked(rows: BookRow[]) {
-  const marked = rows.filter((book) => book.title_issue === "brackets");
+  const marked = rows.filter((book) => book.title_issue === "brackets" && !renaming.value.has(book.id));
   if (!marked.length) {
+    if (rows.some((book) => book.title_issue === "brackets")) return;
     message.value = "选中的书里没有带《》的书名";
     error.value = true;
     return;
   }
+  const ids = marked.map((book) => book.id);
   const next = marked.length === 1 ? marked[0].title_suggestion : "";
-  await act(async () => {
+  const updates = marked
+    .filter((book) => book.title_suggestion)
+    .map((book) => ({ id: book.id, title: book.title_suggestion }));
+  markRenaming(ids, true);
+  try {
     const result = await api<{ renamed: number; written: number; failed: { error: string }[] }>(`/api/books/rename-titles?store=${store.value}`, {
       method: "POST",
-      body: JSON.stringify({ book_ids: marked.map((book) => book.id) }),
+      body: JSON.stringify({ book_ids: ids }),
     });
     const failed = result.failed?.length || 0;
     message.value = failed
@@ -911,8 +950,13 @@ async function renameMarked(rows: BookRow[]) {
         ? `已改为「${next}」，并回写书名`
         : `已改 ${result.renamed} 本，并回写 ${result.written} 本`;
     error.value = failed > 0;
-  });
-  await load(page.value);
+    if (result.renamed) patchBookTitles(updates);
+  } catch (err) {
+    message.value = err instanceof ApiError ? err.message : "重命名失败";
+    error.value = true;
+  } finally {
+    markRenaming(ids, false);
+  }
 }
 
 async function removeBooks() {
