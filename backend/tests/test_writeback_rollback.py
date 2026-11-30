@@ -6,7 +6,7 @@ from fastapi.testclient import TestClient
 
 from app.catalog import edit_book_tags, replace_book_titles, update_book
 from app.main import create_app
-from app.metadata import parse_epub
+from app.metadata import parse_epub, parse_opf_bytes
 
 
 def _epub(path: Path, title: str, authors: list[str] | None = None, tags: list[str] | None = None):
@@ -62,6 +62,9 @@ def test_update_book_rolls_back_when_writeback_fails(tmp_path: Path, monkeypatch
         assert "meta_error" in result
         assert "磁盘只读" in result["meta_error"]
         assert parse_epub(str(root / "book.epub"))["title"] == "海边"
+        assert result.get("opf_written") is True
+        opf = parse_opf_bytes((root / "metadata.opf").read_bytes())
+        assert opf["title"] == "新海边"
 
 
 def test_edit_tags_rolls_back_when_writeback_fails(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
@@ -87,6 +90,9 @@ def test_edit_tags_rolls_back_when_writeback_fails(tmp_path: Path, monkeypatch: 
         assert detail["tags"] == ["旧标签"]
         assert detail["lock_tags"] == 0
         assert parse_epub(str(root / "book.epub"))["tags"] == ["旧标签"]
+        assert report.get("opf_written", 0) >= 1 or (root / "metadata.opf").is_file()
+        opf = parse_opf_bytes((root / "metadata.opf").read_bytes())
+        assert opf["tags"] == ["小说"]
 
 
 def test_replace_title_rolls_back_when_writeback_fails(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):

@@ -1,10 +1,11 @@
-"""从 EPUB、PDF、MOBI/AZW3 和文件名读写书目元数据。不再读写独立的 metadata.opf。"""
+"""从 EPUB、PDF、MOBI/AZW3 和文件名读写书目元数据；回写时同步写入图书目录的 metadata.opf。"""
 
 from __future__ import annotations
 
 import hashlib
 import os
 import re
+import uuid
 import zipfile
 from xml.etree import ElementTree
 
@@ -363,7 +364,7 @@ def parse_formats(sources: list[dict]) -> dict | None:
 
 
 def write_book_fields(path: str, ext: str, fields: dict) -> None:
-    """把 fields 写回电子书源文件。不支持的格式直接报错，不新建 metadata.opf。"""
+    """把 fields 写回电子书源文件。不支持的格式直接报错。"""
     if not fields:
         return
     kind = (ext or "").lower()
@@ -385,6 +386,82 @@ def write_book_fields(path: str, ext: str, fields: dict) -> None:
 
 def write_book_tags(path: str, ext: str, tags: list[str]) -> None:
     write_book_fields(path, ext, {"tags": tags})
+
+
+def sidecar_opf_path(ebook_or_folder: str) -> str:
+    """图书目录旁的 metadata.opf；文件级图书写到父目录。"""
+    folder = os.path.dirname(ebook_or_folder) if os.path.isfile(ebook_or_folder) else ebook_or_folder
+    return os.path.join(folder, "metadata.opf")
+
+
+def write_opf_tags(path: str, tags: list[str], title: str | None = None, authors: list[str] | None = None) -> None:
+    """把标签写入图书文件夹的 metadata.opf。没有该文件时新建。"""
+    fields: dict = {"tags": tags}
+    if not os.path.isfile(path):
+        fields["title"] = title
+        fields["authors"] = authors or []
+    write_opf_fields(path, fields)
+
+
+def write_opf_fields(path: str, fields: dict) -> None:
+    """更新或新建图书目录的 metadata.opf；已有文件只改 fields 里出现的字段。"""
+    if not fields:
+        return
+    if os.path.isfile(path):
+        try:
+            tree = ElementTree.parse(path)
+        except (ElementTree.ParseError, OSError) as exc:
+            raise OSError(f"无法读取 metadata.opf：{exc}") from exc
+        root = tree.getroot()
+        meta = next((el for el in root.iter() if _local(el.tag) == "metadata"), None)
+        if meta is None:
+            meta = ElementTree.SubElement(root, "{http://www.idpf.org/2007/opf}metadata")
+        _apply_opf_fields(meta, fields)
+    else:
+        tree = _new_opf(fields.get("title"), list(fields.get("authors") or []), list(fields.get("tags") or []))
+        meta = next(el for el in tree.getroot().iter() if _local(el.tag) == "metadata")
+        rest = {key: value for key, value in fields.items() if key not in {"title", "authors", "tags"}}
+        if rest:
+            _apply_opf_fields(meta, rest)
+    _write_tree(path, tree)
+
+
+def _write_tree(path: str, tree: ElementTree.ElementTree) -> None:
+    folder = os.path.dirname(path)
+    if folder:
+        os.makedirs(folder, exist_ok=True)
+    temporary = path + ".bm-tmp"
+    try:
+        tree.write(temporary, encoding="utf-8", xml_declaration=True)
+        os.replace(temporary, path)
+    finally:
+        if os.path.exists(temporary):
+            try:
+                os.remove(temporary)
+            except OSError:
+                pass
+
+
+def _new_opf(title: str | None, authors: list[str], tags: list[str]) -> ElementTree.ElementTree:
+    opf = "http://www.idpf.org/2007/opf"
+    dc = "http://purl.org/dc/elements/1.1/"
+    root = ElementTree.Element(f"{{{opf}}}package", {"version": "2.0", "unique-identifier": "uuid_id"})
+    meta = ElementTree.SubElement(root, f"{{{opf}}}metadata")
+    title_el = ElementTree.SubElement(meta, f"{{{dc}}}title")
+    title_el.text = (title or "").strip() or "未命名"
+    for author in authors:
+        name = (author or "").strip()
+        if not name:
+            continue
+        ElementTree.SubElement(meta, f"{{{dc}}}creator").text = name
+    for tag in tags:
+        name = (tag or "").strip()
+        if name:
+            ElementTree.SubElement(meta, f"{{{dc}}}subject").text = name
+    ident = ElementTree.SubElement(meta, f"{{{dc}}}identifier", {"id": "uuid_id"})
+    ident.set(f"{{{opf}}}scheme", "uuid")
+    ident.text = str(uuid.uuid4())
+    return ElementTree.ElementTree(root)
 
 
 def _apply_opf_fields(meta, fields: dict) -> None:
@@ -637,7 +714,10 @@ def write_pdf_fields(path: str, fields: dict) -> None:
     except OSError:
         raise
     except Exception as exc:
-        raise OSError(f"回写 PDF 失败：{exc}") from exc
+        message = str(exc)
+        if "cryptography" in message.lower():
+            message = "该 PDF 使用了 AES 加密，需安装 cryptography 依赖后再回写"
+        raise OSError(f"回写 PDF 失败：{message}") from exc
 
 
 def _pdf_text(value) -> str | None:

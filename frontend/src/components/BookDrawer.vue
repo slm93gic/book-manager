@@ -365,16 +365,21 @@ async function save() {
     lock_series: form.lock_series,
   };
   try {
-    const saved = await api<{ meta_error?: string; opf_error?: string }>(
+    const saved = await api<{ meta_error?: string; opf_error?: string; meta_written?: boolean; opf_written?: boolean }>(
       `/api/books/${props.bookId}?store=${props.store || "library"}`,
       {
         method: "PATCH",
         body: JSON.stringify(body),
       },
     );
-    const metaError = saved?.meta_error || saved?.opf_error;
-    if (metaError) {
-      error.value = `回写源数据失败：${metaError}`;
+    if (saved?.meta_error) {
+      const opfHint = saved.opf_written ? "；已写入 metadata.opf 兜底" : saved.opf_error ? `；OPF 也失败：${saved.opf_error}` : "";
+      error.value = `回写电子书失败（已回滚）：${saved.meta_error}${opfHint}`;
+      emit("saved");
+      return;
+    }
+    if (saved?.opf_error) {
+      notice.value = `电子书已更新，但 metadata.opf 同步失败：${saved.opf_error}`;
       emit("saved");
       return;
     }

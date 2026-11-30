@@ -1984,33 +1984,75 @@ def _restore_book_meta(db: Database, snapshot: dict | None) -> None:
         refresh_fts(conn, book_id)
 
 
+def _opf_seed_fields(row, fields: dict) -> dict:
+    """新建 metadata.opf 时用索引补齐书名/作者/标签。"""
+    seeded = dict(fields)
+    if "title" not in seeded:
+        seeded["title"] = row["title"] or ""
+    if "authors" not in seeded:
+        seeded["authors"] = _split_stored(row["authors_text"])
+    if "tags" not in seeded:
+        seeded["tags"] = _split_stored(row["tags_text"])
+    return seeded
+
+
+def _write_sidecar_opf(db: Database, row, fields: dict) -> tuple[bool, str | None]:
+    """始终尝试写图书目录 metadata.opf；返回 (是否成功, 错误信息)。"""
+    from .metadata import sidecar_opf_path, write_opf_fields
+
+    try:
+        folder = _place(db, row["relative_path"])
+        opf_path = sidecar_opf_path(folder)
+        payload = dict(fields)
+        if not os.path.isfile(opf_path):
+            payload = _opf_seed_fields(row, fields)
+        write_opf_fields(opf_path, payload)
+        return True, None
+    except (OSError, ValueError) as exc:
+        return False, str(exc)
+
+
 def write_back_fields(db: Database, book_id: int, fields: dict) -> dict:
-    """只把改过的字段写回该书主格式文件，不影响同书其他格式，也不改其他图书。"""
+    """回写主格式源文件，并同步写入 metadata.opf；主格式失败时仍尝试 OPF 兜底。"""
     from .metadata import write_book_fields
 
     if not fields:
-        return {"written": 0, "failed": []}
+        return {"written": 0, "failed": [], "opf_written": False, "opf_error": None}
     ensure_connected(db)
     with db.transaction() as conn:
-        row = conn.execute(
-            "SELECT id, relative_path, missing FROM books WHERE id=?",
-            (book_id,),
-        ).fetchone()
+        row = conn.execute("SELECT * FROM books WHERE id=?", (book_id,)).fetchone()
         target = _write_target(conn, book_id) if row and not row["missing"] else None
     if not row or row["missing"]:
-        return {"written": 0, "failed": [{"id": book_id, "error": "图书不存在或已缺失"}]}
-    if not target:
-        return {"written": 0, "failed": [{"id": book_id, "error": "没有可回写的电子书文件"}]}
-    try:
-        path = _place(db, target["relative_path"])
-        write_book_fields(path, target["ext"] or "", dict(fields))
-    except (OSError, ValueError) as exc:
-        return {"written": 0, "failed": [{"id": book_id, "error": str(exc)}]}
-    return {"written": 1, "failed": []}
+        return {
+            "written": 0,
+            "failed": [{"id": book_id, "error": "图书不存在或已缺失"}],
+            "opf_written": False,
+            "opf_error": None,
+        }
+
+    written = 0
+    failed: list[dict] = []
+    if target:
+        try:
+            path = _place(db, target["relative_path"])
+            write_book_fields(path, target["ext"] or "", dict(fields))
+            written = 1
+        except (OSError, ValueError) as exc:
+            failed.append({"id": book_id, "error": str(exc)})
+    else:
+        failed.append({"id": book_id, "error": "没有可回写的电子书文件"})
+
+    opf_written, opf_error = _write_sidecar_opf(db, row, dict(fields))
+    return {
+        "written": written,
+        "failed": failed,
+        "opf_written": opf_written,
+        "opf_error": opf_error,
+    }
 
 
 def write_back_tags(db: Database, book_ids: list[int]) -> dict:
-    """把索引里的标签写回每本选中图书的主格式文件；未选中的图书和其他格式不改。"""
+    """把索引里的标签写回主格式，并同步 metadata.opf；主格式失败时仍尝试 OPF 兜底。"""
     from .metadata import write_book_tags
 
     ids = [int(item) for item in book_ids]
@@ -2021,7 +2063,7 @@ def write_back_tags(db: Database, book_ids: list[int]) -> dict:
     with db.transaction() as conn:
         rows = conn.execute(
             f"""
-            SELECT id, relative_path, tags_text, missing
+            SELECT id, relative_path, title, authors_text, tags_text, missing
             FROM books WHERE id IN ({marks})
             """,
             ids,
@@ -2030,24 +2072,42 @@ def write_back_tags(db: Database, book_ids: list[int]) -> dict:
     found = {int(row["id"]): row for row in rows}
     written = 0
     failed: list[dict] = []
+    opf_written = 0
+    opf_failed: list[dict] = []
     for book_id in ids:
         row = found.get(book_id)
         if not row or row["missing"]:
             failed.append({"id": book_id, "error": "图书不存在或已缺失"})
             continue
-        target = targets.get(book_id)
-        if not target:
-            failed.append({"id": book_id, "error": "没有可回写的电子书文件"})
-            continue
         tags = [item for item in (row["tags_text"] or "").split("、") if item]
-        try:
-            path = _place(db, target["relative_path"])
-            write_book_tags(path, target["ext"] or "", tags)
-        except (OSError, ValueError) as exc:
-            failed.append({"id": book_id, "error": str(exc)})
-            continue
-        written += 1
-    return {"written": written, "failed": failed}
+        fields = {"tags": tags}
+        target = targets.get(book_id)
+        primary_ok = False
+        if target:
+            try:
+                path = _place(db, target["relative_path"])
+                write_book_tags(path, target["ext"] or "", tags)
+                primary_ok = True
+                written += 1
+            except (OSError, ValueError) as exc:
+                failed.append({"id": book_id, "error": str(exc)})
+        else:
+            failed.append({"id": book_id, "error": "没有可回写的电子书文件"})
+
+        ok, err = _write_sidecar_opf(db, row, fields)
+        if ok:
+            opf_written += 1
+        elif err:
+            opf_failed.append({"id": book_id, "error": err})
+            # 主格式已成功但 OPF 失败时，不把该书算进 failed（failed 只表示主格式）
+            if primary_ok:
+                pass
+    return {
+        "written": written,
+        "failed": failed,
+        "opf_written": opf_written,
+        "opf_failed": opf_failed,
+    }
 
 
 def _clean_tag_names(tags: list[str]) -> list[str]:
@@ -2102,7 +2162,7 @@ def edit_book_tags(db: Database, book_ids: list[int], mode: str, tags: list[str]
             conn.execute("UPDATE books SET lock_tags=1 WHERE id=?", (book_id,))
             refresh_fts(conn, book_id)
             changed.append(book_id)
-    report = write_back_tags(db, changed) if changed else {"written": 0, "failed": []}
+    report = write_back_tags(db, changed) if changed else {"written": 0, "failed": [], "opf_written": 0, "opf_failed": []}
     rolled_back = 0
     for item in report["failed"]:
         snap = snapshots.get(int(item["id"]))
@@ -2115,6 +2175,8 @@ def edit_book_tags(db: Database, book_ids: list[int], mode: str, tags: list[str]
         "written": report["written"],
         "failed": failed + report["failed"],
         "unchanged": len(ids) - len(changed) - len(failed),
+        "opf_written": report.get("opf_written", 0),
+        "opf_failed": report.get("opf_failed", []),
     }
 
 
@@ -2477,24 +2539,29 @@ def update_book(db: Database, book_id: int, payload: dict) -> dict:
             _restore_book_meta(db, snapshot)
             result = get_book(db, book_id)
             result["meta_error"] = report["failed"][0]["error"]
-            result["opf_error"] = result["meta_error"]
         elif report["written"]:
             result["meta_written"] = True
             result["meta_fields"] = list(changed)
+        if report.get("opf_written"):
             result["opf_written"] = True
             result["opf_fields"] = list(changed)
+        if report.get("opf_error"):
+            result["opf_error"] = report["opf_error"]
     if filename is not None:
         try:
             renamed = rename_book_filename(db, book_id, str(filename))
             result["file_renamed"] = renamed.get("renamed", False)
             result["filename"] = renamed.get("filename")
             if renamed.get("renamed"):
+                kept = {
+                    key: result[key]
+                    for key in ("meta_written", "meta_fields", "meta_error", "opf_written", "opf_fields", "opf_error")
+                    if key in result
+                }
                 result = get_book(db, book_id)
+                result.update(kept)
                 result["file_renamed"] = True
                 result["filename"] = renamed.get("filename")
-                if changed:
-                    result["meta_written"] = True
-                    result["meta_fields"] = list(changed)
         except (OSError, ValueError) as exc:
             result["file_rename_error"] = str(exc)
     return result
