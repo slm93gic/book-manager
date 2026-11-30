@@ -24,18 +24,17 @@
         </div>
       </div>
       <div class="dup-cards">
-        <article v-for="book in group.books" :key="book.id" class="dup-card" :class="{ picked: picked.has(book.id), pending: !hasFormat(book.primary_format) }" @click="toggle(book.id)">
+        <article v-for="book in group.books" :key="book.id" class="dup-card" :class="{ picked: picked.has(book.id), pending: !bookHasFormat(book) }" @click="toggle(book.id)">
           <input type="checkbox" :checked="picked.has(book.id)" @click.stop @change="toggle(book.id)" />
           <img
-            v-if="!hiddenCovers[book.id]"
             class="cover"
-            :src="`/api/covers/${book.id}?store=${store}`"
+            :class="{ placeholder: hiddenCovers[book.id] }"
+            :src="hiddenCovers[book.id] ? defaultCover : coverUrl(book.id, store)"
             alt=""
             draggable="false"
             loading="lazy"
             @error="hiddenCovers[book.id] = true"
           />
-          <span v-else class="cover placeholder">无封面</span>
           <span class="dup-meta">
             <span class="dup-name">
               <button class="book-title" :title="book.title || '未命名'" @click.stop="detailId = book.id">{{ book.title || "未命名" }}</button>
@@ -46,7 +45,7 @@
             <span class="card-foot">
               <span class="dup-facts">
                 <span class="fact-size">大小 {{ formatSize(book.size) }}</span>
-                <span class="fact-format" :class="{ 'pending-format': !hasFormat(book.primary_format) }">格式 {{ hasFormat(book.primary_format) ? formatLabel(book.primary_format) : "待删除" }}</span>
+                <span class="fact-format" :class="{ 'pending-format': !bookHasFormat(book) }">格式 {{ bookHasFormat(book) ? formatLabel(bookFormats(book)) : "待删除" }}</span>
                 <span class="fact-author" :title="book.authors_text || '—'">作者 {{ book.authors_text || "—" }}</span>
               </span>
               <span class="dup-path" :title="book.relative_path">{{ book.relative_path }}</span>
@@ -64,7 +63,7 @@
 import { computed, onMounted, reactive, ref, watch } from "vue";
 import BookDrawer from "../components/BookDrawer.vue";
 import Pager from "../components/Pager.vue";
-import { api, ApiError, waitJob } from "../api";
+import { api, ApiError, coverUrl, defaultCover, waitJob } from "../api";
 
 const props = defineProps<{ organized?: boolean }>();
 const organized = computed(() => !!props.organized);
@@ -85,17 +84,29 @@ interface DuplicateBook {
   title: string;
   authors_text: string;
   primary_format: string;
+  formats?: string[];
   size: number;
   relative_path: string;
   series?: string;
   series_index?: string;
 }
 
-function hasFormat(value: string | null | undefined) {
-  return !!(value || "").replace(/^\./, "").trim();
+function bookFormats(book: DuplicateBook) {
+  const listed = (book.formats || []).map((item) => item.replace(/^\./, "").trim().toLowerCase()).filter(Boolean);
+  if (listed.length) return listed;
+  const fallback = (book.primary_format || "").replace(/^\./, "").trim().toLowerCase();
+  return fallback ? [fallback] : [];
 }
 
-function formatLabel(value: string | null | undefined) {
+function bookHasFormat(book: DuplicateBook) {
+  return bookFormats(book).length > 0;
+}
+
+function formatLabel(value: string | null | undefined | string[]) {
+  if (Array.isArray(value)) {
+    const labels = value.map((item) => item.replace(/^\./, "").trim().toUpperCase()).filter(Boolean);
+    return labels.length ? labels.join(" · ") : "—";
+  }
   const text = (value || "").replace(/^\./, "").trim();
   return text ? text.toUpperCase() : "—";
 }
@@ -125,13 +136,13 @@ function isLargest(group: { books: DuplicateBook[] }, book: DuplicateBook) {
 }
 
 function bookFormat(book: DuplicateBook) {
-  return (book.primary_format || "").replace(/^\./, "").trim().toLowerCase();
+  return bookFormats(book)[0] || "";
 }
 
 function selectDefaultCopies(list: { books: DuplicateBook[] }[]) {
   const next = new Set<number>();
   for (const group of list) {
-    if (group.books.every((book) => !hasFormat(book.primary_format))) {
+    if (group.books.every((book) => !bookHasFormat(book))) {
       for (const book of group.books) next.add(book.id);
       continue;
     }

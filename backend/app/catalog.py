@@ -9,6 +9,7 @@ from typing import Any
 
 from .db import Database, json_list, now
 from .paths import (
+    FORMAT_RANK,
     confined,
     display_path,
     excluded_name,
@@ -33,9 +34,6 @@ SORTS = {
     "mtime": "b.mtime",
     "series": "b.series COLLATE NOCASE, b.series_index_num, b.title COLLATE NOCASE",
 }
-SOURCE_RANK = {"filename": 0, "mobi": 1, "pdf": 2, "epub": 3, "opf": 4, "manual": 5}
-
-
 def series_num(value: str | None) -> float | None:
     if value is None or value == "":
         return None
@@ -148,7 +146,7 @@ def apply_parsed(conn, book_id: int, meta: dict) -> None:
     if not row["lock_authors"] and meta.get("authors"):
         set_authors(conn, book_id, list(meta["authors"]))
     if not row["lock_tags"] and meta.get("tags") is not None and meta.get("source") != "filename":
-        if meta.get("tags") or meta.get("source") in {"opf", "epub", "pdf"}:
+        if meta.get("tags") or meta.get("source") in {"epub", "pdf", "mobi"}:
             set_tags(conn, book_id, list(meta.get("tags") or []))
     refresh_fts(conn, book_id)
 
@@ -512,12 +510,19 @@ def save_settings(db: Database, payload: dict) -> dict:
     previous = db.setting("library_root")
     previous_classify = db.setting("classify_root")
     previous_share = db.setting("classify_share")
+    previous_smb_share = db.setting("smb_share")
+    previous_smb_path = db.setting("smb_path")
+    previous_classify_path = db.setting("classify_path")
     smb_host = str(payload.get("smb_host") if "smb_host" in payload else "").strip()
-    smb_share = str(payload.get("smb_share") or "").strip()
-    smb_path = str(payload.get("smb_path") or "").strip().strip("/\\")
+    smb_share = str(payload.get("smb_share") if "smb_share" in payload else previous_smb_share or "").strip()
+    smb_path = str(payload.get("smb_path") if "smb_path" in payload else previous_smb_path or "").strip().strip("/\\")
     smb_username = str(payload.get("smb_username") or "").strip()
-    classify_share = str(payload.get("classify_share") or "").strip()
-    classify_path = str(payload.get("classify_path") or "").strip().strip("/\\")
+    classify_share = str(
+        payload.get("classify_share") if "classify_share" in payload else previous_share or ""
+    ).strip()
+    classify_path = str(
+        payload.get("classify_path") if "classify_path" in payload else previous_classify_path or ""
+    ).strip().strip("/\\")
     smb_root = ""
     classify_root = ""
     direct_library = ""
@@ -557,7 +562,7 @@ def save_settings(db: Database, payload: dict) -> dict:
             password = db.setting("smb_password")
         if os.name != "nt":
             smb_root = _container_dir(direct_library, "/library", "原始数据")
-            if classify_share or direct_classify:
+            if classify_share or direct_classify or previous_classify:
                 classify_root = _container_dir(direct_classify, "/shelf", "迁移目标")
         else:
             if direct_library:
@@ -834,10 +839,101 @@ def delete_folder(db: Database, folder_id: int) -> None:
         conn.execute("DELETE FROM folders WHERE id=?", (folder_id,))
 
 
-def delete_books(db: Database, book_ids: list[int], on_progress=None, runner=None) -> dict:
-    """删除所选图书文件夹，并清掉索引。同名只剩一本时取消标记。"""
-    import os
+_IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp"}
+_SIDECAR_NAMES = {"metadata.opf"}
+_JUNK_NAMES = {".ds_store", "thumbs.db", "desktop.ini"}
 
+
+def _ebook_exts(db: Database) -> set[str]:
+    from .paths import DEFAULT_EXTENSIONS, FORMAT_RANK
+
+    configured = {f".{item.lower().lstrip('.')}" for item in json_list(db.setting("extensions"))}
+    return set(FORMAT_RANK) | configured | {f".{item}" for item in DEFAULT_EXTENSIONS}
+
+
+def _is_ebook_name(name: str, ebook_exts: set[str]) -> bool:
+    return os.path.splitext(name)[1].lower() in ebook_exts
+
+
+def _is_discardable_name(name: str) -> bool:
+    lower = name.lower()
+    if lower in _SIDECAR_NAMES or lower in _JUNK_NAMES:
+        return True
+    return os.path.splitext(lower)[1] in _IMAGE_EXTS
+
+
+def _folder_has_other_ebooks(folder: str, ebook_exts: set[str], skip_names: set[str] | None = None) -> bool:
+    """文件夹里是否还有其他电子书格式（不删这些文件时用于判断是否保留目录）。"""
+    skip = {item.lower() for item in (skip_names or set())}
+    try:
+        with os.scandir(folder) as scan:
+            for entry in scan:
+                if entry.name.lower() in skip:
+                    continue
+                if entry.is_symlink():
+                    continue
+                if entry.is_file(follow_symlinks=False) and _is_ebook_name(entry.name, ebook_exts):
+                    return True
+                if entry.is_dir(follow_symlinks=False):
+                    if _folder_has_other_ebooks(entry.path, ebook_exts):
+                        return True
+    except OSError:
+        return False
+    return False
+
+
+def _folder_only_sidecars(folder: str, ebook_exts: set[str]) -> bool:
+    """只剩 opf、图片、垃圾文件或空子目录时，可以删掉整个文件夹。"""
+    try:
+        with os.scandir(folder) as scan:
+            entries = list(scan)
+    except OSError:
+        return False
+    if not entries:
+        return True
+    for entry in entries:
+        if entry.is_symlink():
+            return False
+        if entry.is_file(follow_symlinks=False):
+            if _is_ebook_name(entry.name, ebook_exts):
+                return False
+            if not _is_discardable_name(entry.name):
+                return False
+            continue
+        if entry.is_dir(follow_symlinks=False):
+            if not _folder_only_sidecars(entry.path, ebook_exts):
+                return False
+            continue
+        return False
+    return True
+
+
+def _delete_book_files(folder: str, files: list, ebook_exts: set[str]) -> list[str]:
+    """只删除该书的电子书格式文件，返回已删文件名。"""
+    removed: list[str] = []
+    for row in files:
+        ext = (row["ext"] or "").lower()
+        if ext and not ext.startswith("."):
+            ext = "." + ext
+        if ext not in ebook_exts:
+            continue
+        name = str(row["relative_path"] or "").rsplit("/", 1)[-1]
+        if not name:
+            continue
+        path = os.path.join(folder, name)
+        if not os.path.isfile(path):
+            continue
+        os.remove(path)
+        removed.append(name)
+    return removed
+
+
+def delete_books(db: Database, book_ids: list[int], on_progress=None, runner=None) -> dict:
+    """删除所选图书的电子书文件并清索引。
+
+    若文件夹里还有其他格式电子书，保留文件夹；
+    若只剩 metadata.opf / 封面图片等附属文件，再删除所在文件夹。
+    """
     from .paths import _rmtree
 
     deleted = 0
@@ -845,6 +941,7 @@ def delete_books(db: Database, book_ids: list[int], on_progress=None, runner=Non
     stopped = False
     total = len(book_ids)
     ensure_connected(db)
+    ebook_exts = _ebook_exts(db)
 
     def report(index: int, current: str = "") -> None:
         if on_progress:
@@ -868,6 +965,14 @@ def delete_books(db: Database, book_ids: list[int], on_progress=None, runner=Non
                 "SELECT id, relative_path, folder_name FROM books WHERE id=? AND missing=0",
                 (book_id,),
             ).fetchone()
+            files = (
+                conn.execute(
+                    "SELECT relative_path, ext FROM book_files WHERE book_id=?",
+                    (book_id,),
+                ).fetchall()
+                if row
+                else []
+            )
         if not row or not str(row["relative_path"] or "").strip("/"):
             failed.append({"id": book_id, "error": "图书不存在"})
             report(index)
@@ -879,33 +984,62 @@ def delete_books(db: Database, book_ids: list[int], on_progress=None, runner=Non
             failed.append({"id": book_id, "error": str(exc)})
             report(index, relative)
             continue
-        if os.path.isdir(target):
-            try:
-                _rmtree(target)
-            except OSError as exc:
-                failed.append({"id": book_id, "error": f"无法删除文件夹：{exc}"})
-                report(index, relative)
-                continue
+        parent_rel = relative.rsplit("/", 1)[0] if "/" in relative else ""
+        removed_container = ""
+        try:
+            if os.path.isdir(target):
+                _delete_book_files(target, files, ebook_exts)
+                # 还有其他电子书格式 → 保留文件夹；只剩 opf/图片 → 删除文件夹
+                if not _folder_has_other_ebooks(target, ebook_exts) and (
+                    _folder_only_sidecars(target, ebook_exts) or not os.listdir(target)
+                ):
+                    _rmtree(target)
+                    removed_container = relative
+            elif os.path.isfile(target):
+                os.remove(target)
+                # 文件级图书：删完后若父目录只剩附属文件则一并清掉
+                parent_dir = os.path.dirname(target)
+                if parent_dir and os.path.isdir(parent_dir) and not _folder_has_other_ebooks(parent_dir, ebook_exts):
+                    if _folder_only_sidecars(parent_dir, ebook_exts) or not os.listdir(parent_dir):
+                        _rmtree(parent_dir)
+                        removed_container = parent_rel
+        except OSError as exc:
+            failed.append({"id": book_id, "error": f"无法删除：{exc}"})
+            report(index, relative)
+            continue
         with db.transaction() as conn:
-            rows = conn.execute(
-                """
-                SELECT id FROM books
-                WHERE relative_path=? OR substr(relative_path, 1, ?)=?
-                """,
-                (relative, len(relative) + 1, relative + "/"),
-            ).fetchall()
+            # 文件级图书只删自身；文件夹图书顺带清理其下遗留路径
+            if os.path.splitext(relative)[1].lower() in ebook_exts:
+                rows = conn.execute("SELECT id FROM books WHERE id=?", (book_id,)).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT id FROM books
+                    WHERE relative_path=? OR substr(relative_path, 1, ?)=?
+                    """,
+                    (relative, len(relative) + 1, relative + "/"),
+                ).fetchall()
             for item in rows:
                 conn.execute("DELETE FROM book_fts WHERE rowid=?", (item["id"],))
                 conn.execute("DELETE FROM books WHERE id=?", (item["id"],))
-            folders = conn.execute(
-                """
-                SELECT id, relative_path FROM folders
-                WHERE relative_path=? OR substr(relative_path, 1, ?)=?
-                """,
-                (relative, len(relative) + 1, relative + "/"),
-            ).fetchall()
-            for folder in sorted(folders, key=lambda item: len(item["relative_path"]), reverse=True):
-                conn.execute("DELETE FROM folders WHERE id=?", (folder["id"],))
+            if removed_container:
+                folders = conn.execute(
+                    """
+                    SELECT id, relative_path FROM folders
+                    WHERE relative_path=? OR substr(relative_path, 1, ?)=?
+                    """,
+                    (removed_container, len(removed_container) + 1, removed_container + "/"),
+                ).fetchall()
+                for folder in sorted(folders, key=lambda item: len(item["relative_path"]), reverse=True):
+                    conn.execute("DELETE FROM folders WHERE id=?", (folder["id"],))
+            else:
+                # 文件夹保留：目录节点留给下次扫描；文件级图书对应父目录 is_book 已是 0
+                folder_key = parent_rel if os.path.splitext(relative)[1].lower() in ebook_exts else relative
+                if folder_key:
+                    conn.execute(
+                        "UPDATE folders SET is_book=0 WHERE relative_path=?",
+                        (folder_key,),
+                    )
             remaining = conn.execute(
                 "SELECT id FROM books WHERE folder_name=? AND name_conflict=1 AND missing=0",
                 (row["folder_name"],),
@@ -1147,6 +1281,15 @@ def list_duplicates(db: Database, page: int | None = None, page_size: int | None
         current = min(max(1, int(page or 1)), pages)
         start = (current - 1) * size
         shown = groups[start : start + size]
+    shown_ids = [int(book["id"]) for group in shown for book in group["books"]]
+    with db.transaction() as conn:
+        formats_map = _formats_for_books(conn, shown_ids)
+    for group in shown:
+        for book in group["books"]:
+            formats = formats_map.get(int(book["id"])) or []
+            if not formats and book.get("primary_format"):
+                formats = [str(book["primary_format"]).lstrip(".").lower()]
+            book["formats"] = formats
     return {
         "groups": shown,
         "group_count": total_groups,
@@ -1297,7 +1440,7 @@ def list_books(db: Database, args: dict) -> dict:
     searching = bool(str(args.get("q") or "").strip())
     unpaged = searching or bool(str(args.get("suggest") or "").strip())
     page = max(1, int(args.get("page") or 1))
-    page_size = min(100, max(1, int(args.get("page_size") or 40)))
+    page_size = min(1000, max(1, int(args.get("page_size") or 40)))
     sort = SORTS.get(args.get("sort") or "name", SORTS["name"])
     order = "DESC" if str(args.get("order") or "").lower() == "desc" else "ASC"
     with db.transaction() as conn:
@@ -1327,18 +1470,9 @@ def list_books(db: Database, args: dict) -> dict:
             page_size = total
     items = []
     inbox = config["inbox"]
-    for row in rows:
-        item = dict(row)
-        unclassified = bool(item.pop("parent_open"))
-        path = item["relative_path"]
-        if any(path == prefix or path.startswith(prefix + "/") for prefix in inbox):
-            unclassified = True
-        item["unclassified"] = unclassified
-        fix = suggest_title(item.get("title"))
-        item["title_issue"] = fix["issue"]
-        item["title_suggestion"] = fix["title"] if fix["issue"] else ""
-        items.append(item)
+    book_ids = [int(row["id"]) for row in rows]
     with db.transaction() as conn:
+        formats_map = _formats_for_books(conn, book_ids)
         suggestion_rows = conn.execute(
             """
             SELECT suggested_category AS name, COUNT(*) AS n
@@ -1348,6 +1482,21 @@ def list_books(db: Database, args: dict) -> dict:
             ORDER BY n DESC, suggested_category
             """
         ).fetchall()
+    for row in rows:
+        item = dict(row)
+        unclassified = bool(item.pop("parent_open"))
+        path = item["relative_path"]
+        if any(path == prefix or path.startswith(prefix + "/") for prefix in inbox):
+            unclassified = True
+        item["unclassified"] = unclassified
+        formats = formats_map.get(int(item["id"])) or []
+        if not formats and item.get("primary_format"):
+            formats = [str(item["primary_format"]).lstrip(".").lower()]
+        item["formats"] = formats
+        fix = suggest_title(item.get("title"))
+        item["title_issue"] = fix["issue"]
+        item["title_suggestion"] = fix["title"] if fix["issue"] else ""
+        items.append(item)
     suggestions = [{"name": row["name"], "count": row["n"]} for row in suggestion_rows]
     return {"items": items, "total": total, "page": page, "page_size": page_size, "suggestions": suggestions}
 
@@ -1424,7 +1573,11 @@ def get_book(db: Database, book_id: int) -> dict:
         if not row:
             raise ValueError("图书不存在")
         files = conn.execute(
-            "SELECT relative_path, ext, size, mtime, is_primary FROM book_files WHERE book_id=? ORDER BY is_primary DESC, relative_path",
+            f"""
+            SELECT relative_path, ext, size, mtime, is_primary
+            FROM book_files WHERE book_id=?
+            ORDER BY is_primary DESC, {_format_rank_sql()}, relative_path
+            """,
             (book_id,),
         ).fetchall()
         authors = conn.execute(
@@ -1435,10 +1588,14 @@ def get_book(db: Database, book_id: int) -> dict:
             "SELECT t.name FROM tags t JOIN book_tags bt ON bt.tag_id=t.id WHERE bt.book_id=? ORDER BY t.name",
             (book_id,),
         ).fetchall()
+        formats = _formats_for_books(conn, [book_id]).get(book_id) or []
     data = dict(row)
     data["files"] = [dict(item) for item in files]
     data["authors"] = [item["name"] for item in authors]
     data["tags"] = [item["name"] for item in tags]
+    if not formats and data.get("primary_format"):
+        formats = [str(data["primary_format"]).lstrip(".").lower()]
+    data["formats"] = formats
     return data
 
 
@@ -1446,42 +1603,112 @@ def _split_stored(text: str | None) -> list[str]:
     return [item for item in (text or "").split("、") if item]
 
 
+def _format_rank_sql() -> str:
+    return """
+        CASE lower(ext)
+            WHEN '.epub' THEN 0 WHEN '.pdf' THEN 1 WHEN '.mobi' THEN 2
+            WHEN '.azw3' THEN 3 WHEN '.azw' THEN 4 WHEN '.azw4' THEN 5
+            ELSE 99
+        END
+    """
+
+
+def _ebook_files(conn, book_id: int) -> list:
+    return conn.execute(
+        f"""
+        SELECT relative_path, ext, is_primary FROM book_files
+        WHERE book_id=? AND lower(ext) IN ('.epub', '.pdf', '.mobi', '.azw', '.azw3', '.azw4', '.fb2', '.djvu', '.cbz', '.cbr', '.kfx')
+        ORDER BY {_format_rank_sql()}, relative_path
+        """,
+        (book_id,),
+    ).fetchall()
+
+
+def _writable_files(conn, book_id: int) -> list:
+    from .metadata import is_writable_ext
+
+    return [row for row in _ebook_files(conn, book_id) if is_writable_ext(row["ext"])]
+
+
+def _primary_file(conn, book_id: int):
+    row = conn.execute(
+        """
+        SELECT relative_path, ext FROM book_files
+        WHERE book_id=? AND is_primary=1
+        ORDER BY id LIMIT 1
+        """,
+        (book_id,),
+    ).fetchone()
+    if row:
+        return row
+    files = _ebook_files(conn, book_id)
+    return files[0] if files else None
+
+
+def _formats_for_books(conn, book_ids: list[int]) -> dict[int, list[str]]:
+    if not book_ids:
+        return {}
+    marks = ",".join("?" for _ in book_ids)
+    rows = conn.execute(
+        f"""
+        SELECT book_id, ext FROM book_files
+        WHERE book_id IN ({marks})
+          AND lower(ext) IN ('.epub', '.pdf', '.mobi', '.azw', '.azw3', '.azw4', '.fb2', '.djvu', '.cbz', '.cbr', '.kfx')
+        ORDER BY book_id, {_format_rank_sql()}, relative_path
+        """,
+        book_ids,
+    ).fetchall()
+    result: dict[int, list[str]] = {}
+    for row in rows:
+        book_id = int(row["book_id"])
+        ext = (row["ext"] or "").lower().lstrip(".")
+        if not ext:
+            continue
+        bucket = result.setdefault(book_id, [])
+        if ext not in bucket:
+            bucket.append(ext)
+    return result
+
+
+def _write_target(conn, book_id: int):
+    """只回写当前图书的主格式；同书其他格式文件不动。"""
+    from .metadata import is_writable_ext
+
+    primary = _primary_file(conn, book_id)
+    if primary and is_writable_ext(primary["ext"]):
+        return primary
+    writable = _writable_files(conn, book_id)
+    return writable[0] if writable else None
+
+
 def write_back_fields(db: Database, book_id: int, fields: dict) -> dict:
-    """把图书详情里改过的字段写回该书的 metadata.opf。"""
-    from .metadata import write_opf_fields
+    """只把改过的字段写回该书主格式文件，不影响同书其他格式，也不改其他图书。"""
+    from .metadata import write_book_fields
 
     if not fields:
         return {"written": 0, "failed": []}
     ensure_connected(db)
     with db.transaction() as conn:
         row = conn.execute(
-            """
-            SELECT id, relative_path, title, authors_text, tags_text, missing
-            FROM books WHERE id=?
-            """,
+            "SELECT id, relative_path, missing FROM books WHERE id=?",
             (book_id,),
         ).fetchone()
+        target = _write_target(conn, book_id) if row and not row["missing"] else None
     if not row or row["missing"]:
         return {"written": 0, "failed": [{"id": book_id, "error": "图书不存在或已缺失"}]}
+    if not target:
+        return {"written": 0, "failed": [{"id": book_id, "error": "没有可回写的电子书文件"}]}
     try:
-        folder = _place(db, row["relative_path"])
-        if not os.path.isdir(folder):
-            raise OSError("图书文件夹不存在")
-        path = os.path.join(folder, "metadata.opf")
-        payload = dict(fields)
-        if not os.path.isfile(path):
-            payload.setdefault("title", row["title"] or "")
-            payload.setdefault("authors", _split_stored(row["authors_text"]))
-            payload.setdefault("tags", _split_stored(row["tags_text"]))
-        write_opf_fields(path, payload)
+        path = _place(db, target["relative_path"])
+        write_book_fields(path, target["ext"] or "", dict(fields))
     except (OSError, ValueError) as exc:
         return {"written": 0, "failed": [{"id": book_id, "error": str(exc)}]}
     return {"written": 1, "failed": []}
 
 
 def write_back_tags(db: Database, book_ids: list[int]) -> dict:
-    """把索引里的标签写回每本书文件夹中的 metadata.opf。"""
-    from .metadata import write_opf_tags
+    """把索引里的标签写回每本选中图书的主格式文件；未选中的图书和其他格式不改。"""
+    from .metadata import write_book_tags
 
     ids = [int(item) for item in book_ids]
     if not ids:
@@ -1491,11 +1718,12 @@ def write_back_tags(db: Database, book_ids: list[int]) -> dict:
     with db.transaction() as conn:
         rows = conn.execute(
             f"""
-            SELECT id, relative_path, title, authors_text, tags_text, missing
+            SELECT id, relative_path, tags_text, missing
             FROM books WHERE id IN ({marks})
             """,
             ids,
         ).fetchall()
+        targets = {book_id: _write_target(conn, book_id) for book_id in ids}
     found = {int(row["id"]): row for row in rows}
     written = 0
     failed: list[dict] = []
@@ -1504,13 +1732,14 @@ def write_back_tags(db: Database, book_ids: list[int]) -> dict:
         if not row or row["missing"]:
             failed.append({"id": book_id, "error": "图书不存在或已缺失"})
             continue
+        target = targets.get(book_id)
+        if not target:
+            failed.append({"id": book_id, "error": "没有可回写的电子书文件"})
+            continue
         tags = [item for item in (row["tags_text"] or "").split("、") if item]
-        authors = [item for item in (row["authors_text"] or "").split("、") if item]
         try:
-            folder = _place(db, row["relative_path"])
-            if not os.path.isdir(folder):
-                raise OSError("图书文件夹不存在")
-            write_opf_tags(os.path.join(folder, "metadata.opf"), tags, row["title"], authors)
+            path = _place(db, target["relative_path"])
+            write_book_tags(path, target["ext"] or "", tags)
         except (OSError, ValueError) as exc:
             failed.append({"id": book_id, "error": str(exc)})
             continue
@@ -1528,7 +1757,7 @@ def _clean_tag_names(tags: list[str]) -> list[str]:
 
 
 def edit_book_tags(db: Database, book_ids: list[int], mode: str, tags: list[str]) -> dict:
-    """增删或替换选中图书的标签。只有标签实际变化时才锁定并回写 metadata.opf。"""
+    """增删或替换选中图书的标签。只有标签实际变化时才锁定并回写电子书源数据。"""
     action = (mode or "").strip()
     if action not in {"add", "remove", "replace"}:
         raise ValueError("请选择添加、移除或替换")
@@ -1579,7 +1808,7 @@ _FOLDER_NAME_LIMIT = 80
 
 
 def rename_marked_books(db: Database, book_ids: list[int]) -> dict:
-    """把带《》或拼音的书名改干净，文件夹一并改名，并回写 metadata.opf。"""
+    """把带《》或拼音的书名改干净：只改索引并回写电子书源数据，不改磁盘文件夹/文件名。"""
     from .metadata import suggest_title
 
     ids = [int(item) for item in book_ids]
@@ -1603,15 +1832,14 @@ def rename_marked_books(db: Database, book_ids: list[int]) -> dict:
         if outcome.get("changed"):
             renamed += 1
         report = write_back_fields(db, book_id, outcome["fields"])
+        written += report["written"]
         if report["failed"]:
             failed.append({"id": book_id, "error": report["failed"][0]["error"]})
-        else:
-            written += report["written"]
     return {"renamed": renamed, "written": written, "failed": failed}
 
 
 def rename_leading_numbers(db: Database, book_ids: list[int]) -> dict:
-    """去掉书名开头的数字，回写 metadata.opf，名称不长时一并重命名文件夹。"""
+    """去掉书名开头的数字：只改索引并回写电子书源数据，不改磁盘文件夹/文件名。"""
     ids = [int(item) for item in book_ids]
     if not ids:
         raise ValueError("请先选择图书")
@@ -1633,10 +1861,9 @@ def rename_leading_numbers(db: Database, book_ids: list[int]) -> dict:
         if outcome.get("changed"):
             renamed += 1
         report = write_back_fields(db, book_id, outcome["fields"])
+        written += report["written"]
         if report["failed"]:
             failed.append({"id": book_id, "error": report["failed"][0]["error"]})
-        else:
-            written += report["written"]
     return {"renamed": renamed, "written": written, "failed": failed}
 
 
@@ -1650,18 +1877,6 @@ def _rename_one_leading_number(db: Database, book_id: int) -> dict:
         new_title = strip_leading_number(row["title"])
         if not new_title or new_title == (row["title"] or ""):
             return {"skipped": True}
-        folder_name = row["folder_name"] or ""
-        new_folder = new_title if len(new_title) <= _FOLDER_NAME_LIMIT and not name_error(new_title) else ""
-        rename_folder = bool(new_folder) and new_folder != folder_name
-        relative = row["relative_path"]
-        if rename_folder:
-            parent = parent_rel(relative) or ""
-            if name_taken(_place(db, parent), new_folder):
-                return {"error": "同名文件夹已存在"}
-            new_rel = join_rel(parent, new_folder)
-            os.rename(_place(db, relative), _place(db, new_rel))
-            _move_prefix(conn, relative, new_rel)
-            conn.execute("UPDATE folders SET name=? WHERE relative_path=?", (new_folder, new_rel))
         conn.execute("UPDATE books SET title=?, lock_title=1 WHERE id=?", (new_title, book_id))
         refresh_fts(conn, book_id)
     return {"changed": True, "fields": {"title": new_title}}
@@ -1695,7 +1910,7 @@ def replace_book_titles(
     on_progress=None,
     runner=None,
 ) -> dict:
-    """把选中图书的书名或作者里的一段或多段文字换成另一段，并回写 metadata.opf。不改文件夹名。"""
+    """把选中图书的书名或作者里的一段或多段文字换成另一段，并回写电子书源数据。不改文件夹名。"""
     ids = [int(item) for item in book_ids]
     prepare_replace(ids, find, field, finds)
     terms = _replace_terms(find, finds)
@@ -1743,10 +1958,9 @@ def replace_book_titles(
         else:
             updated += 1
             back = write_back_fields(db, book_id, outcome["fields"])
+            written += back["written"]
             if back["failed"]:
                 failed.append({"id": book_id, "error": back["failed"][0]["error"]})
-            else:
-                written += back["written"]
         report(index)
     return {
         "updated": updated,
@@ -1815,19 +2029,7 @@ def _rename_marked_book(db: Database, book_id: int, suggest_title) -> dict:
         new_title = (fix["title"] or "").strip()
         if not new_title:
             return {"error": "改后的书名为空"}
-        folder_name = row["folder_name"] or ""
-        new_folder = new_title if len(new_title) <= _FOLDER_NAME_LIMIT and not name_error(new_title) else ""
-        rename_folder = bool(new_folder) and new_folder != folder_name
-        relative = row["relative_path"]
-        if rename_folder:
-            parent = parent_rel(relative) or ""
-            if name_taken(_place(db, parent), new_folder):
-                return {"error": "同名文件夹已存在"}
-            new_rel = join_rel(parent, new_folder)
-            os.rename(_place(db, relative), _place(db, new_rel))
-            _move_prefix(conn, relative, new_rel)
-            conn.execute("UPDATE folders SET name=? WHERE relative_path=?", (new_folder, new_rel))
-        changed = new_title != (row["title"] or "") or rename_folder or fix["authors"] is not None
+        changed = new_title != (row["title"] or "") or fix["authors"] is not None
         conn.execute("UPDATE books SET title=?, lock_title=1 WHERE id=?", (new_title, book_id))
         if fix["authors"] is not None:
             set_authors(conn, book_id, fix["authors"])
@@ -1887,19 +2089,22 @@ def update_book(db: Database, book_id: int, payload: dict) -> dict:
                 (1 if payload["lock_tags"] else 0, book_id),
             )
         refresh_fts(conn, book_id)
-    changed = _changed_opf_fields(row, payload)
+    changed = _changed_meta_fields(row, payload)
     result = get_book(db, book_id)
     if changed:
         report = write_back_fields(db, book_id, changed)
-        if report["failed"]:
-            result["opf_error"] = report["failed"][0]["error"]
-        elif report["written"]:
+        if report["written"]:
+            result["meta_written"] = True
+            result["meta_fields"] = list(changed)
             result["opf_written"] = True
             result["opf_fields"] = list(changed)
+        if report["failed"]:
+            result["meta_error"] = report["failed"][0]["error"]
+            result["opf_error"] = result["meta_error"]
     return result
 
 
-def _changed_opf_fields(row, payload: dict) -> dict:
+def _changed_meta_fields(row, payload: dict) -> dict:
     """只收集图书详情里真正改过、需要回写的字段。"""
     changed: dict = {}
     if "title" in payload:
@@ -2001,6 +2206,7 @@ def outermost(paths: list[str]) -> list[str]:
 
 
 def book_paths(conn, book_ids: list[int]) -> list[str]:
+    """返回可移动的图书路径；文件级多格式图书归一到所在文件夹。"""
     if not book_ids:
         return []
     marks = ",".join("?" for _ in book_ids)
@@ -2008,7 +2214,15 @@ def book_paths(conn, book_ids: list[int]) -> list[str]:
         f"SELECT relative_path FROM books WHERE id IN ({marks}) AND missing=0",
         book_ids,
     ).fetchall()
-    return [row["relative_path"] for row in rows]
+    paths: list[str] = []
+    for row in rows:
+        relative = str(row["relative_path"] or "")
+        ext = os.path.splitext(relative)[1].lower()
+        if ext in FORMAT_RANK and "/" in relative:
+            paths.append(relative.rsplit("/", 1)[0])
+        else:
+            paths.append(relative)
+    return paths
 
 
 def folder_paths(conn, folder_ids: list[int]) -> list[str]:

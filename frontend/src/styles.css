@@ -744,7 +744,7 @@ input[type="checkbox"] { accent-color: var(--accent); }
   align-items: start;
 }
 .drawer .cover.lg { display: block; width: 340px; height: 476px; margin: 0 auto 8px; object-fit: cover; }
-.drawer .cover.lg.placeholder { display: grid; }
+.drawer .cover.lg.placeholder { display: block; }
 .detail-row { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 10px; }
 .detail-side .muted { display: block; text-align: center; margin: 0; font-size: 12px; }
 .detail-form .field { margin-bottom: 8px; gap: 4px; }
@@ -997,12 +997,9 @@ input[type="checkbox"] { accent-color: var(--accent); }
   box-shadow: 0 8px 18px rgba(28, 25, 23, 0.18);
 }
 .cover.placeholder {
-  display: inline-grid;
-  place-items: center;
-  color: var(--muted);
-  font-size: 11px;
-  box-shadow: none;
-  border: 1px dashed #d6d3d1;
+  object-fit: cover;
+  box-shadow: 0 6px 14px rgba(28, 25, 23, 0.12);
+  border: 0;
 }
 .cover.lg { width: 180px; height: 252px; border-radius: 16px; }
 .lib-cards .cover, .dup-cards .cover { width: 112px; height: 156px; }
@@ -1168,7 +1165,7 @@ table.plain tr:last-child td { border-bottom: 0; }
   border-radius: 0;
   box-shadow: none;
 }
-.poster-cards .cover.placeholder { display: grid; }
+.poster-cards .cover.placeholder { display: block; }
 .poster-detail {
   position: absolute;
   inset: 0;

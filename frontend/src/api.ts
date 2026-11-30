@@ -33,6 +33,15 @@ export function saveToken(token: string) {
   localStorage.setItem("bm_token", token);
 }
 
+export const defaultCover = "/default-cover.svg";
+
+export function coverUrl(bookId: number, store = "library") {
+  const params = new URLSearchParams({ store });
+  const token = localStorage.getItem("bm_token");
+  if (token) params.set("token", token);
+  return `/api/covers/${bookId}?${params}`;
+}
+
 export async function waitJob(id: number): Promise<Job> {
   while (true) {
     const job = await api<Job>(`/api/jobs/${id}`);
@@ -60,6 +69,7 @@ export interface BookRow {
   series: string;
   series_index: string;
   primary_format: string;
+  formats?: string[];
   relative_path: string;
   size: number;
   name_conflict: number;

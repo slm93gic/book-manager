@@ -1,11 +1,10 @@
-"""从 OPF、EPUB、PDF、MOBI 和文件名读取书目，并把标签写回 metadata.opf。"""
+"""从 EPUB、PDF、MOBI/AZW3 和文件名读写书目元数据。不再读写独立的 metadata.opf。"""
 
 from __future__ import annotations
 
 import hashlib
 import os
 import re
-import uuid
 import zipfile
 from xml.etree import ElementTree
 
@@ -185,13 +184,19 @@ _DIGIT_CHARS = frozenset("0123456789０１２３４５６７８９")
 
 
 def strip_leading_number(title: str | None) -> str:
-    """去掉书名开头的数字和紧跟着的分隔符。数字本身就是书名时返回空字符串。"""
+    """去掉书名开头的编号前缀（如 01、021_）。数字本身是书名一部分时返回空字符串。"""
     text = (title or "").strip()
     matched = _LEADING_DIGITS.match(text)
     if not matched:
         return ""
+    digits = matched.group(0)
     rest = text[matched.end() :]
     if rest[:1] in _RANGE_MARK and len(rest) > 1 and rest[1] in _DIGIT_CHARS:
+        return ""
+    # 有分隔符（01_书、114 书）或前导零编号（01书）才当作前缀；「10天…」这类保留
+    has_separator = bool(_LEADING_SEPARATOR.match(rest))
+    padded = len(digits) >= 2 and digits.startswith(("0", "０"))
+    if not has_separator and not padded:
         return ""
     cleaned = _LEADING_SEPARATOR.sub("", rest).strip()
     return cleaned
@@ -290,10 +295,14 @@ def parse_opf_bytes(data: bytes) -> dict | None:
     return meta
 
 
+SOURCE_RANK = {"filename": 0, "mobi": 1, "pdf": 2, "epub": 3, "manual": 5}
+WRITABLE_EXTS = {".epub", ".pdf", ".mobi", ".azw", ".azw3", ".azw4"}
+
+
 def merge_meta(primary: dict | None, extra: dict | None) -> dict | None:
-    """OPF 优先。电子书内部只补上 OPF 里没有的书名、作者、出版社和 ISBN。"""
+    """合并两份书目；primary 已有的字段优先，空缺才用 extra 补上。"""
     if not primary:
-        return extra
+        return dict(extra) if extra else None
     if not extra:
         return primary
     for key in (
@@ -311,40 +320,71 @@ def merge_meta(primary: dict | None, extra: dict | None) -> dict | None:
         if not primary.get(key) and extra.get(key):
             primary[key] = extra[key]
     if not primary.get("authors") and extra.get("authors"):
-        primary["authors"] = extra["authors"]
+        primary["authors"] = list(extra["authors"])
     if not primary.get("tags") and extra.get("tags"):
-        primary["tags"] = extra["tags"]
+        primary["tags"] = list(extra["tags"])
     return primary
 
 
-def write_opf_tags(path: str, tags: list[str], title: str | None = None, authors: list[str] | None = None) -> None:
-    """把标签写入图书文件夹的 metadata.opf。没有该文件时新建，不改电子书正文。"""
-    fields: dict = {"tags": tags}
+def merge_metas(metas: list[dict]) -> dict | None:
+    """同书多格式时，按来源可信度从高到低合并（EPUB > PDF > MOBI）。"""
+    usable = [dict(item) for item in metas if item]
+    if not usable:
+        return None
+    usable.sort(key=lambda item: SOURCE_RANK.get(str(item.get("source") or ""), 0), reverse=True)
+    result: dict | None = None
+    for meta in usable:
+        result = merge_meta(result, meta)
+    return result
+
+
+def normalize_ext(ext: str | None) -> str:
+    kind = (ext or "").lower().strip()
+    if kind and not kind.startswith("."):
+        kind = "." + kind
+    return kind
+
+
+def is_writable_ext(ext: str | None) -> bool:
+    return normalize_ext(ext) in WRITABLE_EXTS
+
+
+def parse_formats(sources: list[dict]) -> dict | None:
+    """解析同夹下多个格式文件并合并书目。sources 项含 path、ext。"""
+    metas: list[dict] = []
+    for item in sources:
+        path = item.get("path") or ""
+        if not path:
+            continue
+        meta = parse_primary(path, item.get("ext") or "")
+        if meta:
+            metas.append(meta)
+    return merge_metas(metas)
+
+
+def write_book_fields(path: str, ext: str, fields: dict) -> None:
+    """把 fields 写回电子书源文件。不支持的格式直接报错，不新建 metadata.opf。"""
+    if not fields:
+        return
+    kind = (ext or "").lower()
+    if kind and not kind.startswith("."):
+        kind = "." + kind
     if not os.path.isfile(path):
-        fields["title"] = title
-        fields["authors"] = authors or []
-    write_opf_fields(path, fields)
+        raise OSError("电子书文件不存在")
+    if kind == ".epub":
+        write_epub_fields(path, fields)
+        return
+    if kind == ".pdf":
+        write_pdf_fields(path, fields)
+        return
+    if kind in {".mobi", ".azw", ".azw3", ".azw4"}:
+        write_mobi_fields(path, fields)
+        return
+    raise OSError(f"暂不支持回写 {kind or '未知'} 格式，请使用 EPUB / PDF / MOBI / AZW3")
 
 
-def write_opf_fields(path: str, fields: dict) -> None:
-    """只更新 fields 里出现的书目字段。已有文件的其他内容保留，不改电子书正文。"""
-    if os.path.isfile(path):
-        try:
-            tree = ElementTree.parse(path)
-        except (ElementTree.ParseError, OSError) as exc:
-            raise OSError(f"无法读取 metadata.opf：{exc}") from exc
-        root = tree.getroot()
-        meta = next((el for el in root.iter() if _local(el.tag) == "metadata"), None)
-        if meta is None:
-            meta = ElementTree.SubElement(root, "{http://www.idpf.org/2007/opf}metadata")
-        _apply_opf_fields(meta, fields)
-    else:
-        tree = _new_opf(fields.get("title"), list(fields.get("authors") or []), list(fields.get("tags") or []))
-        meta = next(el for el in tree.getroot().iter() if _local(el.tag) == "metadata")
-        rest = {key: value for key, value in fields.items() if key not in {"title", "authors", "tags"}}
-        if rest:
-            _apply_opf_fields(meta, rest)
-    _write_tree(path, tree)
+def write_book_tags(path: str, ext: str, tags: list[str]) -> None:
+    write_book_fields(path, ext, {"tags": tags})
 
 
 def _apply_opf_fields(meta, fields: dict) -> None:
@@ -430,12 +470,11 @@ def _set_attr(element, name: str, value: str) -> None:
     element.attrib[name] = value
 
 
-def _write_tree(path: str, tree: ElementTree.ElementTree) -> None:
-    folder = os.path.dirname(path)
-    os.makedirs(folder, exist_ok=True)
+def _replace_file(path: str, data: bytes) -> None:
     temporary = path + ".bm-tmp"
     try:
-        tree.write(temporary, encoding="utf-8", xml_declaration=True)
+        with open(temporary, "wb") as fh:
+            fh.write(data)
         os.replace(temporary, path)
     finally:
         if os.path.exists(temporary):
@@ -443,35 +482,6 @@ def _write_tree(path: str, tree: ElementTree.ElementTree) -> None:
                 os.remove(temporary)
             except OSError:
                 pass
-
-
-def _new_opf(title: str | None, authors: list[str], tags: list[str]) -> ElementTree.ElementTree:
-    opf = "http://www.idpf.org/2007/opf"
-    dc = "http://purl.org/dc/elements/1.1/"
-    root = ElementTree.Element(f"{{{opf}}}package", {"version": "2.0", "unique-identifier": "uuid_id"})
-    meta = ElementTree.SubElement(root, f"{{{opf}}}metadata")
-    title_el = ElementTree.SubElement(meta, f"{{{dc}}}title")
-    title_el.text = (title or "").strip() or "未命名"
-    for author in authors:
-        name = (author or "").strip()
-        if not name:
-            continue
-        ElementTree.SubElement(meta, f"{{{dc}}}creator").text = name
-    for tag in tags:
-        ElementTree.SubElement(meta, f"{{{dc}}}subject").text = tag
-    ident = ElementTree.SubElement(meta, f"{{{dc}}}identifier", {"id": "uuid_id"})
-    ident.set(f"{{{opf}}}scheme", "uuid")
-    ident.text = str(uuid.uuid4())
-    return ElementTree.ElementTree(root)
-
-
-def parse_opf_file(path: str) -> dict | None:
-    try:
-        with open(path, "rb") as fh:
-            data = fh.read(2_000_000)
-    except OSError:
-        return None
-    return parse_opf_bytes(data)
 
 
 def parse_epub(path: str) -> dict | None:
@@ -488,6 +498,42 @@ def parse_epub(path: str) -> dict | None:
     meta["source"] = "epub"
     meta["confidence"] = "medium"
     return meta
+
+
+def write_epub_fields(path: str, fields: dict) -> None:
+    """更新 EPUB 包内 content.opf 的书目字段，不改章节正文。"""
+    temporary = path + ".bm-tmp"
+    try:
+        with zipfile.ZipFile(path, "r") as src:
+            opf_name = _epub_opf_name(src)
+            if not opf_name:
+                raise OSError("EPUB 缺少 content.opf")
+            try:
+                root = ElementTree.fromstring(src.read(opf_name))
+            except ElementTree.ParseError as exc:
+                raise OSError(f"无法解析 EPUB 元数据：{exc}") from exc
+            meta = next((el for el in root.iter() if _local(el.tag) == "metadata"), None)
+            if meta is None:
+                meta = ElementTree.SubElement(root, "{http://www.idpf.org/2007/opf}metadata")
+            _apply_opf_fields(meta, fields)
+            new_opf = ElementTree.tostring(root, encoding="utf-8", xml_declaration=True)
+            with zipfile.ZipFile(temporary, "w") as dst:
+                for info in src.infolist():
+                    payload = new_opf if info.filename == opf_name else src.read(info.filename)
+                    target = zipfile.ZipInfo(filename=info.filename, date_time=info.date_time)
+                    target.compress_type = info.compress_type
+                    target.external_attr = info.external_attr
+                    target.flag_bits = info.flag_bits
+                    dst.writestr(target, payload)
+        os.replace(temporary, path)
+    except (OSError, zipfile.BadZipFile) as exc:
+        raise OSError(f"回写 EPUB 失败：{exc}") from exc
+    finally:
+        if os.path.exists(temporary):
+            try:
+                os.remove(temporary)
+            except OSError:
+                pass
 
 
 def _epub_opf_name(zf: zipfile.ZipFile) -> str | None:
@@ -508,7 +554,7 @@ def _epub_opf_name(zf: zipfile.ZipFile) -> str | None:
 
 
 def parse_pdf(path: str) -> dict | None:
-    """只读文末的书目字典。不打开页面和 XMP，损坏的交叉引用表不会把整份 PDF 反复读上来。"""
+    """只读文档信息字典。不打开页面和 XMP，损坏的交叉引用表不会把整份 PDF 反复读上来。"""
     try:
         import logging
 
@@ -529,12 +575,69 @@ def parse_pdf(path: str) -> dict | None:
     keywords = _pdf_text(info.get("/Keywords") if hasattr(info, "get") else None)
     publisher = _pdf_text(info.get("/Publisher") if hasattr(info, "get") else None)
     meta["publisher"] = publisher
+    meta["description"] = subject
     meta["isbn"] = _isbn_from_text(" ".join(item for item in (subject, keywords, publisher) if item))
-    if subject:
-        meta["tags"] = [part.strip() for part in re.split(r"[;,，]", subject) if part.strip() and "isbn" not in part.lower()]
-    if not any(meta.get(key) for key in ("title", "authors", "publisher", "isbn")):
+    tag_source = keywords or subject
+    if tag_source:
+        meta["tags"] = [
+            part.strip()
+            for part in re.split(r"[;,，、|/]", tag_source)
+            if part.strip() and "isbn" not in part.lower()
+        ]
+    if not any(meta.get(key) for key in ("title", "authors", "publisher", "isbn", "tags")):
         return None
     return meta
+
+
+def write_pdf_fields(path: str, fields: dict) -> None:
+    """更新 PDF 文档信息字典中的书目字段。"""
+    try:
+        import logging
+
+        from pypdf import PdfReader, PdfWriter
+
+        logging.getLogger("pypdf").setLevel(logging.ERROR)
+        reader = PdfReader(path, strict=False, root_object_recovery_limit=0)
+        writer = PdfWriter()
+        writer.append(reader)
+        meta: dict[str, str] = {}
+        if reader.metadata:
+            for key, value in reader.metadata.items():
+                text = _pdf_text(value)
+                if text:
+                    meta[key] = text
+        if "title" in fields:
+            meta["/Title"] = (fields.get("title") or "").strip()
+        if "authors" in fields:
+            meta["/Author"] = "、".join(item.strip() for item in (fields.get("authors") or []) if item and item.strip())
+        if "tags" in fields:
+            meta["/Keywords"] = "; ".join(item.strip() for item in (fields.get("tags") or []) if item and item.strip())
+        if "publisher" in fields:
+            meta["/Publisher"] = (fields.get("publisher") or "").strip()
+        if "description" in fields:
+            meta["/Subject"] = (fields.get("description") or "").strip()
+        if "isbn" in fields:
+            isbn = (fields.get("isbn") or "").strip()
+            if isbn:
+                meta["/Keywords"] = "; ".join(
+                    part for part in (meta.get("/Keywords", ""), f"ISBN {isbn}") if part
+                )
+        writer.add_metadata(meta)
+        temporary = path + ".bm-tmp"
+        try:
+            with open(temporary, "wb") as fh:
+                writer.write(fh)
+            os.replace(temporary, path)
+        finally:
+            if os.path.exists(temporary):
+                try:
+                    os.remove(temporary)
+                except OSError:
+                    pass
+    except OSError:
+        raise
+    except Exception as exc:
+        raise OSError(f"回写 PDF 失败：{exc}") from exc
 
 
 def _pdf_text(value) -> str | None:
@@ -564,8 +667,11 @@ def parse_mobi_title(path: str) -> dict | None:
     header_len = int.from_bytes(chunk[at + 4 : at + 8], "big")
     title = _mobi_full_name(chunk, at, start, path) if header_len >= 0x5C else None
     authors: list[str] = []
+    tags: list[str] = []
     publisher = None
     isbn = None
+    description = None
+    language = None
     exth_title = None
     trailing_title = None
     exth = at + header_len
@@ -574,7 +680,7 @@ def parse_mobi_title(path: str) -> dict | None:
         count = int.from_bytes(chunk[exth + 8 : exth + 12], "big")
         trailing_title = _text_at(chunk, exth + exth_len)
         pos = exth + 12
-        for _ in range(min(count, 80)):
+        for _ in range(min(count, 120)):
             if pos + 8 > len(chunk):
                 break
             kind = int.from_bytes(chunk[pos : pos + 4], "big")
@@ -586,22 +692,181 @@ def parse_mobi_title(path: str) -> dict | None:
                 authors.append(text)
             elif kind == 101 and text and not publisher:
                 publisher = text
+            elif kind == 103 and text and not description:
+                description = text
             elif kind == 104 and text and not isbn:
                 isbn = _isbn([text])
+            elif kind == 105 and text:
+                tags.append(text)
+            elif kind == 524 and text and not language:
+                language = text
             elif kind == 503 and text:
                 exth_title = text
             pos += length
     title = clean_text(exth_title) or clean_text(title) or trailing_title
     authors = [item for item in (clean_text(author) for author in authors) if item]
+    tags = [item for item in (clean_text(tag) for tag in tags) if item]
     publisher = clean_text(publisher)
-    if not any((title, authors, publisher, isbn)):
+    description = clean_text(description)
+    language = clean_text(language)
+    if not any((title, authors, publisher, isbn, tags, description)):
         return None
-    meta = empty_meta("mobi", "medium" if authors or publisher or isbn else "low")
+    meta = empty_meta("mobi", "medium" if authors or publisher or isbn or tags else "low")
     meta["title"] = title
     meta["authors"] = authors
+    meta["tags"] = tags
     meta["publisher"] = publisher
     meta["isbn"] = isbn
+    meta["description"] = description[:4000] if description else None
+    meta["language"] = language
     return meta
+
+
+def write_mobi_fields(path: str, fields: dict) -> None:
+    """改写 PalmDB 首条记录里的 EXTH 元数据，适用于 MOBI / AZW / AZW3。"""
+    try:
+        with open(path, "rb") as fh:
+            data = bytearray(fh.read())
+    except OSError as exc:
+        raise OSError(f"无法读取 MOBI：{exc}") from exc
+    if len(data) < 86:
+        raise OSError("MOBI 文件过短")
+    nrec = int.from_bytes(data[76:78], "big")
+    if nrec < 1 or 78 + nrec * 8 > len(data):
+        raise OSError("MOBI 记录表无效")
+    offsets = [int.from_bytes(data[78 + i * 8 : 82 + i * 8], "big") for i in range(nrec)]
+    r0_start = offsets[0]
+    r0_end = offsets[1] if nrec > 1 else len(data)
+    if not (0 <= r0_start < r0_end <= len(data)):
+        raise OSError("MOBI 首条记录无效")
+    record0 = bytearray(data[r0_start:r0_end])
+    at = record0.find(b"MOBI")
+    if at < 0 or at + 8 > len(record0):
+        raise OSError("不是有效的 MOBI/AZW3")
+    header_len = int.from_bytes(record0[at + 4 : at + 8], "big")
+    if header_len <= 0:
+        raise OSError("MOBI 头长度无效")
+    exth_at = at + header_len
+    records: list[tuple[int, bytes]] = []
+    if exth_at + 12 <= len(record0) and record0[exth_at : exth_at + 4] == b"EXTH":
+        exth_len = int.from_bytes(record0[exth_at + 4 : exth_at + 8], "big")
+        count = int.from_bytes(record0[exth_at + 8 : exth_at + 12], "big")
+        pos = exth_at + 12
+        for _ in range(min(count, 200)):
+            if pos + 8 > len(record0):
+                break
+            kind = int.from_bytes(record0[pos : pos + 4], "big")
+            length = int.from_bytes(record0[pos + 4 : pos + 8], "big")
+            if length < 8 or pos + length > len(record0):
+                break
+            records.append((kind, bytes(record0[pos + 8 : pos + length])))
+            pos += length
+        after = bytearray(record0[exth_at + exth_len :])
+        head = bytearray(record0[:exth_at])
+    else:
+        # 没有 EXTH 时插在 MOBI 头之后，原尾部（含 full name）后移
+        head = bytearray(record0[:exth_at])
+        after = bytearray(record0[exth_at:])
+
+    def encode(text: str) -> bytes:
+        return text.encode("utf-8")
+
+    def drop(kinds: set[int]) -> None:
+        nonlocal records
+        records = [(kind, payload) for kind, payload in records if kind not in kinds]
+
+    if "title" in fields:
+        drop({503})
+        title = (fields.get("title") or "").strip()
+        if title:
+            records.append((503, encode(title)))
+        head, after = _mobi_update_full_name(head, at, after, title)
+    if "authors" in fields:
+        drop({100})
+        for author in fields.get("authors") or []:
+            text = (author or "").strip()
+            if text:
+                records.append((100, encode(text)))
+    if "publisher" in fields:
+        drop({101})
+        publisher = (fields.get("publisher") or "").strip()
+        if publisher:
+            records.append((101, encode(publisher)))
+    if "description" in fields:
+        drop({103})
+        description = (fields.get("description") or "").strip()
+        if description:
+            records.append((103, encode(description[:4000])))
+    if "isbn" in fields:
+        drop({104})
+        isbn = (fields.get("isbn") or "").strip()
+        if isbn:
+            records.append((104, encode(isbn)))
+    if "tags" in fields:
+        drop({105})
+        for tag in fields.get("tags") or []:
+            text = (tag or "").strip()
+            if text:
+                records.append((105, encode(text)))
+    if "language" in fields:
+        drop({524})
+        language = (fields.get("language") or "").strip()
+        if language:
+            records.append((524, encode(language)))
+
+    body = bytearray()
+    for kind, payload in records:
+        entry_len = 8 + len(payload)
+        body += kind.to_bytes(4, "big")
+        body += entry_len.to_bytes(4, "big")
+        body += payload
+    pad = (4 - ((12 + len(body)) % 4)) % 4
+    exth = bytearray(b"EXTH")
+    exth += (12 + len(body) + pad).to_bytes(4, "big")
+    exth += len(records).to_bytes(4, "big")
+    exth += body
+    exth += b"\x00" * pad
+    # 标记存在 EXTH（MOBI header offset 0x80）
+    if at + 0x84 <= len(head):
+        flag = int.from_bytes(head[at + 0x80 : at + 0x84], "big") | 0x40
+        head[at + 0x80 : at + 0x84] = flag.to_bytes(4, "big")
+    new_record0 = head + exth + after
+    delta = len(new_record0) - (r0_end - r0_start)
+    prefix = bytearray(data[:r0_start])
+    for i in range(nrec):
+        off = 78 + i * 8
+        new_off = offsets[i] if i == 0 else offsets[i] + delta
+        prefix[off : off + 4] = new_off.to_bytes(4, "big")
+    _replace_file(path, bytes(prefix + new_record0 + data[r0_end:]))
+
+
+def _mobi_update_full_name(head: bytearray, at: int, after: bytearray, title: str) -> tuple[bytearray, bytearray]:
+    """尽量就地更新 MOBI full name；放不下时改写 EXTH 后的名字区。"""
+    if at + 0x5C > len(head):
+        return head, after
+    name_off = int.from_bytes(head[at + 0x54 : at + 0x58], "big")
+    name_len = int.from_bytes(head[at + 0x58 : at + 0x5C], "big")
+    raw = title.encode("utf-8") if title else b""
+    # full name 相对 PalmDOC 开头；若落在 after 区则整体重写
+    if name_off >= len(head) and name_off < len(head) + max(name_len, 1) + len(after) + 8:
+        local = name_off - len(head)
+        if local < 0:
+            return head, after
+        prefix = after[:local]
+        # 丢掉旧名字及可能的填充，保留更后面的内容
+        rest = after[local + max(name_len, 0) :]
+        padded = raw + b"\x00"
+        pad = (4 - (len(padded) % 4)) % 4
+        padded += b"\x00" * pad
+        head = bytearray(head)
+        head[at + 0x54 : at + 0x58] = name_off.to_bytes(4, "big")
+        head[at + 0x58 : at + 0x5C] = len(raw).to_bytes(4, "big")
+        return head, bytearray(prefix + padded + rest)
+    if name_len > 0 and name_off + name_len <= len(head) and len(raw) <= name_len:
+        head = bytearray(head)
+        head[name_off : name_off + name_len] = raw + b"\x00" * (name_len - len(raw))
+        head[at + 0x58 : at + 0x5C] = len(raw).to_bytes(4, "big")
+    return head, after
 
 
 def _text_at(chunk: bytes, pos: int) -> str | None:
@@ -647,11 +912,11 @@ def head_hash(path: str, nbytes: int = 65536) -> str | None:
 
 
 def parse_primary(path: str, ext: str) -> dict | None:
-    ext = ext.lower()
-    if ext == ".epub":
+    kind = normalize_ext(ext)
+    if kind == ".epub":
         return parse_epub(path)
-    if ext == ".pdf":
+    if kind == ".pdf":
         return parse_pdf(path)
-    if ext in {".mobi", ".azw", ".azw3", ".azw4"}:
+    if kind in {".mobi", ".azw", ".azw3", ".azw4"}:
         return parse_mobi_title(path)
     return None

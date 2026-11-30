@@ -11,7 +11,7 @@ from .catalog import book_paths, folder_paths, outermost, read_config
 from .db import Database, now
 from .moves import execute_moves
 from .rules import apply_rules
-from .scan import scan_stores
+from .scan import scan_library_store, scan_shelf_store
 
 
 class JobRunner:
@@ -162,8 +162,9 @@ class JobManager:
             thread.start()
         return self.get(job_id)
 
-    def start_scan(self) -> dict:
-        return self._start("scan", self._scan)
+    def start_scan(self, store: str = "library") -> dict:
+        selected = "shelf" if store == "shelf" else "library"
+        return self._start("scan", lambda job_id, runner: self._scan(job_id, runner, selected))
 
     def start_move(self, sources: list[str], target: str, conflict: str, store: str = "library") -> dict:
         return self._start("move", lambda job_id, runner: self._move(job_id, runner, sources, target, conflict, store))
@@ -204,10 +205,11 @@ class JobManager:
     def cancel(self, job_id: int) -> None:
         self._runner(job_id).cancel()
 
-    def _scan(self, job_id: int, runner: JobRunner) -> None:
+    def _scan(self, job_id: int, runner: JobRunner, store: str = "library") -> None:
         log_path = self._log_path(job_id)
         log_path.parent.mkdir(parents=True, exist_ok=True)
-        self.mark(job_id, "running", "正在扫描")
+        label = "已整理" if store == "shelf" else "未分类"
+        self.mark(job_id, "running", f"正在扫描{label}")
         with log_path.open("a", encoding="utf-8") as log:
             def on_error(path: str, message: str) -> None:
                 log.write(f"{path}\t{message}\n")
@@ -222,15 +224,21 @@ class JobManager:
                 from .catalog import ensure_connected
 
                 ensure_connected(self.db)
-                self.mark(job_id, "running", "正在扫描")
-                status = scan_stores(self.db, self.shelf or self.db, read_config(self.db), runner, on_progress, on_error)
+                self.mark(job_id, "running", f"正在扫描{label}")
+                config = read_config(self.db)
+                if store == "shelf":
+                    status = scan_shelf_store(
+                        self.db, self.shelf or self.db, config, runner, on_progress, on_error
+                    )
+                else:
+                    status = scan_library_store(self.db, config, runner, on_progress, on_error)
             except Exception as exc:
                 self.mark(job_id, "failed", str(exc))
                 return
         if status == "cancelled":
             self.mark(job_id, "cancelled", "已取消")
         else:
-            self.mark(job_id, "completed", "扫描完成")
+            self.mark(job_id, "completed", f"{label}扫描完成")
 
     def _folder_exists(self, db: Database, relative: str) -> bool:
         with db.transaction() as conn:

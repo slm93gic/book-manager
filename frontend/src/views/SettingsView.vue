@@ -12,17 +12,6 @@
           <span v-if="status" class="status-pill" :data-status="status.readable ? 'running' : 'failed'">{{ status.readable ? "已连接" : "未连接" }}</span>
         </div>
         <div class="sheet-body">
-          <div v-if="status" class="route-board">
-            <article class="route-card">
-              <span>原始数据</span>
-              <strong>{{ status.root_display || "未连接" }}</strong>
-            </article>
-            <div class="route-join" aria-hidden="true"></div>
-            <article class="route-card dest">
-              <span>迁移目标</span>
-              <strong>{{ status.classify_display || "未设置" }}</strong>
-            </article>
-          </div>
           <div v-if="status" class="route-flags">
             <em :data-on="status.readable">{{ status.readable ? "可读" : "不可读" }}</em>
             <em :data-on="status.writable">{{ status.writable ? "可写" : "不可写" }}</em>
@@ -34,12 +23,6 @@
             <label class="field">账户<input v-model="form.smb_username" placeholder="Samba 用户名" autocomplete="username" /></label>
             <label class="field">密码<input v-model="form.smb_password" type="password" autocomplete="current-password" :placeholder="status?.smb_password_set ? '已保存，留空则不修改' : 'SMB 密码'" /></label>
           </div>
-          <p class="settings-kicker">路径</p>
-          <div class="field-pair">
-            <label class="field">原始数据路径<span class="field-hint">共享名，例如 书库。容器里对应 /library</span><input v-model="form.source_path" placeholder="书库" /></label>
-            <label class="field">迁移目标路径<span class="field-hint">共享名，例如 books。容器里对应 /shelf</span><input v-model="form.target_path" placeholder="books" /></label>
-          </div>
-          <p class="settings-note">路径和现在一样时，保存不会清空扫描记录。路径一旦改掉，索引会清空，需要重新扫描。</p>
         </div>
       </div>
       <div class="panel sheet">
@@ -84,8 +67,6 @@ const form = reactive({
   smb_host: "",
   smb_username: "",
   smb_password: "",
-  source_path: "",
-  target_path: "",
   extensions: "",
   excludes: "",
   includes: "",
@@ -108,21 +89,12 @@ function scanWhen(value: string) {
   return value.replace("T", " ").slice(0, 16);
 }
 
-function joinPath(share: string, subpath: string) {
-  const name = (share || "").trim();
-  const extra = (subpath || "").trim().replace(/^[/\\]+/, "");
-  if (!name) return "";
-  return extra ? `${name}/${extra}` : name;
-}
-
 async function load() {
   const data = await api<any>("/api/settings");
   status.value = data;
   form.smb_host = data.smb_host ? `smb://${data.smb_host}` : "";
   form.smb_username = data.smb_username || "";
   form.smb_password = "";
-  form.source_path = joinPath(data.smb_share, data.smb_path);
-  form.target_path = joinPath(data.classify_share, data.classify_path);
   form.extensions = lines(data.extensions);
   form.excludes = lines(data.excludes);
   form.includes = lines(data.includes);
@@ -140,8 +112,6 @@ async function save() {
         smb_host: form.smb_host.trim(),
         smb_username: form.smb_username.trim(),
         smb_password: form.smb_password,
-        source_path: form.source_path.trim(),
-        target_path: form.target_path.trim(),
         extensions: form.extensions,
         excludes: form.excludes,
         includes: form.includes,
@@ -153,8 +123,6 @@ async function save() {
     message.value = "已保存";
     form.smb_password = "";
     form.smb_host = status.value.smb_host ? `smb://${status.value.smb_host}` : form.smb_host;
-    form.source_path = joinPath(status.value.smb_share, status.value.smb_path);
-    form.target_path = joinPath(status.value.classify_share, status.value.classify_path);
   } catch (err) {
     message.value = err instanceof ApiError ? err.message : "保存失败";
     error.value = true;

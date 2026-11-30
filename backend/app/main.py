@@ -508,9 +508,10 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
         return FileResponse(path, media_type="text/plain; charset=utf-8", filename=path.name)
 
     @app.post("/api/jobs/scan")
-    def start_scan(request: Request):
+    def start_scan(request: Request, store: str = "library"):
+        selected = "shelf" if store == "shelf" else "library"
         try:
-            return request.app.state.core.jobs.start_scan()
+            return request.app.state.core.jobs.start_scan(selected)
         except RuntimeError as exc:
             raise HTTPException(409, str(exc)) from exc
 

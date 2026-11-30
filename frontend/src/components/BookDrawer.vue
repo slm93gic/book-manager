@@ -8,9 +8,14 @@
       </div>
       <div class="detail-body">
         <div class="detail-side">
-          <img v-if="showCover" class="cover lg" :src="`/api/covers/${book.id}?store=${store}`" alt="" @error="hideCover" />
-          <span v-else class="cover lg placeholder">无封面</span>
-          <p class="muted">来源 {{ book.metadata_source || "未知" }} · 可信度 {{ book.confidence || "未知" }} · {{ book.primary_format }}</p>
+          <img
+            class="cover lg"
+            :class="{ placeholder: !showCover }"
+            :src="showCover ? coverUrl(book.id, store || 'library') : defaultCover"
+            alt=""
+            @error="hideCover"
+          />
+          <p class="muted">来源 {{ book.metadata_source || "未知" }} · 可信度 {{ book.confidence || "未知" }} · {{ formatList }}</p>
         </div>
         <div class="detail-form">
           <div class="field">
@@ -52,7 +57,7 @@
             <span class="field-name">简介</span>
             <textarea v-model="form.description" rows="6" />
           </div>
-          <p class="muted detail-note">保存时只回写改过的书名、作者、标签、丛书、出版社、ISBN 和简介。没有 metadata.opf 会新建，不改电子书正文。</p>
+          <p class="muted detail-note">保存时只把改过的书名、作者、标签、丛书、出版社、ISBN 和简介写回该书主格式文件；同书其他格式文件不改，也不改章节正文。</p>
           <p v-if="error" class="notice error">{{ error }}</p>
           <button class="primary" @click="save">保存并锁定已改字段</button>
         </div>
@@ -69,13 +74,21 @@
 </template>
 
 <script setup lang="ts">
-import { reactive, ref, watch } from "vue";
-import { api, ApiError } from "../api";
+import { computed, reactive, ref, watch } from "vue";
+import { api, ApiError, coverUrl, defaultCover } from "../api";
 
 const props = defineProps<{ bookId: number | null; store?: string }>();
 const emit = defineEmits<{ close: []; saved: [] }>();
 const open = ref(false);
 const book = ref<any>(null);
+const formatList = computed(() => {
+  const formats = (book.value?.formats || [])
+    .map((item: string) => String(item || "").replace(/^\./, "").trim().toUpperCase())
+    .filter(Boolean);
+  if (formats.length) return formats.join(" · ");
+  const fallback = String(book.value?.primary_format || "").replace(/^\./, "").trim().toUpperCase();
+  return fallback || "未知格式";
+});
 const authors = ref("");
 const tags = ref("");
 const error = ref("");
@@ -117,7 +130,7 @@ watch(
 );
 
 function hideCover() {
-  showCover.value = false;
+  if (showCover.value) showCover.value = false;
 }
 
 function split(value: string) {
@@ -136,25 +149,29 @@ async function save() {
     form.lock_series = true;
   }
   try {
-    const saved = await api<{ opf_error?: string }>(`/api/books/${props.bookId}?store=${props.store || "library"}`, {
-      method: "PATCH",
-      body: JSON.stringify({
-        title: form.title,
-        authors: split(authors.value),
-        tags: split(tags.value),
-        series: form.series,
-        series_index: form.series_index,
-        publisher: form.publisher,
-        isbn: form.isbn,
-        description: form.description,
-        lock_title: form.lock_title,
-        lock_authors: form.lock_authors,
-        lock_tags: form.lock_tags,
-        lock_series: form.lock_series,
-      }),
-    });
-    if (saved?.opf_error) {
-      error.value = `修改已记在本机，回写 metadata.opf 失败：${saved.opf_error}`;
+    const saved = await api<{ meta_error?: string; opf_error?: string }>(
+      `/api/books/${props.bookId}?store=${props.store || "library"}`,
+      {
+        method: "PATCH",
+        body: JSON.stringify({
+          title: form.title,
+          authors: split(authors.value),
+          tags: split(tags.value),
+          series: form.series,
+          series_index: form.series_index,
+          publisher: form.publisher,
+          isbn: form.isbn,
+          description: form.description,
+          lock_title: form.lock_title,
+          lock_authors: form.lock_authors,
+          lock_tags: form.lock_tags,
+          lock_series: form.lock_series,
+        }),
+      },
+    );
+    const metaError = saved?.meta_error || saved?.opf_error;
+    if (metaError) {
+      error.value = `修改已记在本机，回写电子书源数据失败：${metaError}`;
       emit("saved");
       return;
     }

@@ -1,4 +1,4 @@
-"""三阶段扫描：走目录、读 OPF、解析电子书内部信息。"""
+"""三阶段扫描：走目录、解析 EPUB/PDF/MOBI/AZW3 等电子书源数据。"""
 
 from __future__ import annotations
 
@@ -7,7 +7,7 @@ from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 
 from .catalog import apply_parsed, refresh_fts, root_folder, set_authors, set_tags
 from .db import Database, now
-from .metadata import clean_text, head_hash, merge_meta, parse_book_folder, parse_opf_file, parse_primary
+from .metadata import clean_text, head_hash, parse_book_folder, parse_formats
 from .paths import (
     FORMAT_RANK,
     confined,
@@ -35,8 +35,6 @@ def _extensions(config: dict) -> set[str]:
 
 def _is_book(files, extensions: set[str]) -> bool:
     for entry in files:
-        if entry.name.lower() == "metadata.opf":
-            return True
         ext = os.path.splitext(entry.name)[1].lower().lstrip(".")
         if ext in extensions:
             return True
@@ -55,22 +53,15 @@ def _choose_primary(files, extensions: set[str]):
     return candidates[0][2]
 
 
-def _needs_body(meta: dict | None) -> bool:
-    if not meta:
-        return True
-    return not all(meta.get(key) for key in ("title", "authors", "publisher", "isbn"))
-
-
 def _parse_task(task: dict) -> dict:
     result = {"id": task["id"], "hash": None, "meta": None, "error": None}
     try:
-        if task.get("primary_path"):
-            result["hash"] = head_hash(task["primary_path"])
-        opf_meta = parse_opf_file(task["opf_path"]) if task.get("opf_path") else None
-        body_meta = None
-        if task.get("primary_path") and _needs_body(opf_meta):
-            body_meta = parse_primary(task["primary_path"], task.get("ext") or "")
-        result["meta"] = merge_meta(opf_meta, body_meta)
+        sources = list(task.get("sources") or [])
+        if not sources and task.get("primary_path"):
+            sources = [{"path": task["primary_path"], "ext": task.get("ext") or ""}]
+        if sources:
+            result["hash"] = head_hash(sources[0]["path"])
+            result["meta"] = parse_formats(sources)
     except Exception as exc:  # 单本失败不能打断整库扫描
         result["error"] = str(exc)
     return result
@@ -219,11 +210,7 @@ def scan_library(db: Database, config: dict, runner: Runner | None = None, on_pr
                 detected = _is_book(files, extensions) and inner != ""
                 if detected and not included_book(rel, includes):
                     detected = False
-                opf_hash = ""
                 if detected:
-                    opf_entry = next((entry for entry in files if entry.name.lower() == "metadata.opf"), None)
-                    if opf_entry:
-                        opf_hash = head_hash(opf_entry.path) or ""
                     progress["books"] += 1
                 if prefix and inner == "":
                     display_name = prefix
@@ -239,7 +226,6 @@ def scan_library(db: Database, config: dict, runner: Runner | None = None, on_pr
                             "is_book": detected,
                             "files": files,
                             "abs_path": abs_path,
-                            "opf_hash": opf_hash,
                         }
                     )
                 if len(buffer) >= 80:
@@ -273,73 +259,74 @@ def scan_library(db: Database, config: dict, runner: Runner | None = None, on_pr
         pool.shutdown(wait=False, cancel_futures=True)
 
 
-def scan_stores(library: Database, shelf: Database, config: dict, runner: Runner | None = None, on_progress=None, on_error=None) -> str:
-    """书库和 books 各扫进自己的库，缺失标记不会跨库。"""
-    from .catalog import classify_destination, sync_shelf
-
+def scan_library_store(library: Database, config: dict, runner: Runner | None = None, on_progress=None, on_error=None) -> str:
+    """只扫描未分类书库（原始数据目录）。"""
     library_config = dict(config)
     library_config["classify_root"] = ""
     library_config["classify_share"] = ""
-    status = scan_library(library, library_config, runner, on_progress, on_error)
-    if status != "completed":
-        return status
+    return scan_library(library, library_config, runner, on_progress, on_error)
+
+
+def scan_shelf_store(library: Database, shelf: Database, config: dict, runner: Runner | None = None, on_progress=None, on_error=None) -> str:
+    """只扫描已整理目录（迁移目标 / books）。"""
+    from .catalog import classify_destination, sync_shelf
+
     try:
         root, _share = classify_destination(library)
-    except ValueError:
-        return status
+    except ValueError as exc:
+        raise ValueError(str(exc) or "未设置迁移目标目录") from exc
     if not root or not os.path.isdir(root):
-        return status
+        raise ValueError("迁移目标目录不存在")
     sync_shelf(library, shelf)
-    shelf_config = dict(library_config)
+    shelf_config = dict(config)
+    shelf_config["classify_root"] = ""
+    shelf_config["classify_share"] = ""
     shelf_config["library_root"] = root
     return scan_library(shelf, shelf_config, runner, on_progress, on_error)
 
 
-def _upsert(conn, item: dict, gen: int, tasks: list[dict]) -> None:
-    rel = item["rel"]
-    parent = None if rel == "" else (rel.rsplit("/", 1)[0] if "/" in rel else "")
-    parent_id = None
-    if parent is not None:
-        row = conn.execute("SELECT id FROM folders WHERE relative_path=?", (parent,)).fetchone()
-        parent_id = row["id"] if row else None
-    existing = conn.execute("SELECT id FROM folders WHERE relative_path=?", (rel,)).fetchone()
-    if existing:
-        conn.execute(
-            """
-            UPDATE folders
-            SET parent_id=?, name=?, is_book=?, missing=0, scan_gen=?
-            WHERE id=?
-            """,
-            (parent_id, item["name"], 1 if item["is_book"] else 0, gen, existing["id"]),
-        )
-        folder_id = existing["id"]
-    else:
-        cur = conn.execute(
-            """
-            INSERT INTO folders(relative_path, parent_id, name, is_book, is_classified, missing, scan_gen)
-            VALUES (?, ?, ?, ?, 0, 0, ?)
-            """,
-            (rel, parent_id, item["name"], 1 if item["is_book"] else 0, gen),
-        )
-        folder_id = int(cur.lastrowid)
-    if not item["is_book"]:
-        return
-    files = item["files"]
-    opf = next((entry for entry in files if entry.name.lower() == "metadata.opf"), None)
+def scan_stores(library: Database, shelf: Database, config: dict, runner: Runner | None = None, on_progress=None, on_error=None) -> str:
+    """依次扫描未分类和已整理；测试或需要全量刷新时使用。"""
+    status = scan_library_store(library, config, runner, on_progress, on_error)
+    if status != "completed":
+        return status
+    try:
+        return scan_shelf_store(library, shelf, config, runner, on_progress, on_error)
+    except ValueError:
+        return status
+
+
+def _ranked_ebooks(files) -> list:
     ranked = []
     for entry in files:
         ext = os.path.splitext(entry.name)[1].lower()
         if ext in FORMAT_RANK:
             ranked.append((FORMAT_RANK[ext], entry.name.lower(), entry))
     ranked.sort()
-    primary = ranked[0][2] if ranked else None
-    total_size = sum(entry.size for entry in files)
-    mtime = max((entry.mtime for entry in files), default=0)
-    primary_size = primary.size if primary else 0
-    primary_mtime = primary.mtime if primary else 0
-    sig = f"{primary_size}:{primary_mtime}:{opf.size if opf else 0}:{opf.mtime if opf else 0}:{item.get('opf_hash') or ''}"
-    primary_ext = os.path.splitext(primary.name)[1].lower() if primary else ""
-    book = conn.execute("SELECT * FROM books WHERE relative_path=?", (rel,)).fetchone()
+    return ranked
+
+
+def _upsert_one_book(
+    conn,
+    *,
+    book_rel: str,
+    folder_id: int,
+    folder_name: str,
+    title_hint: str,
+    parent_name: str,
+    primary,
+    attachments: list,
+    sources: list[dict],
+    gen: int,
+    tasks: list[dict],
+    file_level: bool = False,
+) -> None:
+    """写入/更新一本图书。file_level=True 时 book_rel 指向具体电子书文件。"""
+    primary_ext = os.path.splitext(primary.name)[1].lower()
+    total_size = sum(entry.size for entry in attachments)
+    mtime = max((entry.mtime for entry in attachments), default=primary.mtime)
+    sig = f"{primary.size}:{primary.mtime}:{primary.name.lower()}"
+    book = conn.execute("SELECT * FROM books WHERE relative_path=?", (book_rel,)).fetchone()
     if book:
         conn.execute(
             """
@@ -350,7 +337,7 @@ def _upsert(conn, item: dict, gen: int, tasks: list[dict]) -> None:
             """,
             (
                 folder_id,
-                item["name"],
+                folder_name,
                 total_size,
                 mtime,
                 sig,
@@ -364,9 +351,8 @@ def _upsert(conn, item: dict, gen: int, tasks: list[dict]) -> None:
         if not clean_text(book["title"]):
             source = "filename"
         skip = book["file_sig"] == sig and source not in ("", "filename") and book["head_hash"]
-        parent_name = parent.rsplit("/", 1)[-1] if parent else ""
         if source in ("", "filename"):
-            apply_parsed(conn, book_id, parse_book_folder(item["name"], parent_name))
+            apply_parsed(conn, book_id, parse_book_folder(title_hint, parent_name))
     else:
         cur = conn.execute(
             """
@@ -377,41 +363,111 @@ def _upsert(conn, item: dict, gen: int, tasks: list[dict]) -> None:
             """,
             (
                 folder_id,
-                rel,
-                item["name"],
+                book_rel,
+                folder_name,
                 total_size,
                 mtime,
                 sig,
                 primary_ext.lstrip("."),
                 gen,
                 gen,
-                item["name"],
+                title_hint,
             ),
         )
         book_id = int(cur.lastrowid)
-        parent_name = parent.rsplit("/", 1)[-1] if parent else ""
-        apply_parsed(conn, book_id, parse_book_folder(item["name"], parent_name))
+        apply_parsed(conn, book_id, parse_book_folder(title_hint, parent_name))
         skip = False
     conn.execute("DELETE FROM book_files WHERE book_id=?", (book_id,))
-    for entry in files:
+    for entry in attachments:
         ext = os.path.splitext(entry.name)[1].lower()
-        is_primary = primary is not None and entry.name == primary.name
+        file_rel = book_rel if file_level else join_rel(book_rel, entry.name)
+        is_primary = entry.name == primary.name
         conn.execute(
             """
             INSERT INTO book_files(book_id, relative_path, ext, size, mtime, is_primary)
             VALUES (?, ?, ?, ?, ?, ?)
             """,
-            (book_id, join_rel(rel, entry.name), ext, entry.size, entry.mtime, 1 if is_primary else 0),
+            (book_id, file_rel, ext, entry.size, entry.mtime, 1 if is_primary else 0),
         )
     if not skip:
         tasks.append(
             {
                 "id": book_id,
-                "opf_path": opf.path if opf else None,
-                "primary_path": primary.path if primary else None,
+                "primary_path": primary.path,
                 "ext": primary_ext,
+                "sources": sources,
                 "sig": sig,
             }
+        )
+
+
+def _upsert(conn, item: dict, gen: int, tasks: list[dict]) -> None:
+    rel = item["rel"]
+    parent = None if rel == "" else (rel.rsplit("/", 1)[0] if "/" in rel else "")
+    parent_id = None
+    if parent is not None:
+        row = conn.execute("SELECT id FROM folders WHERE relative_path=?", (parent,)).fetchone()
+        parent_id = row["id"] if row else None
+    ranked = _ranked_ebooks(item["files"]) if item["is_book"] else []
+    # 同夹多格式时，目录只作容器；每种格式单独成书，方便列表展示和后续删除
+    folder_is_book = 1 if item["is_book"] and len(ranked) <= 1 else 0
+    existing = conn.execute("SELECT id FROM folders WHERE relative_path=?", (rel,)).fetchone()
+    if existing:
+        conn.execute(
+            """
+            UPDATE folders
+            SET parent_id=?, name=?, is_book=?, missing=0, scan_gen=?
+            WHERE id=?
+            """,
+            (parent_id, item["name"], folder_is_book, gen, existing["id"]),
+        )
+        folder_id = existing["id"]
+    else:
+        cur = conn.execute(
+            """
+            INSERT INTO folders(relative_path, parent_id, name, is_book, is_classified, missing, scan_gen)
+            VALUES (?, ?, ?, ?, 0, 0, ?)
+            """,
+            (rel, parent_id, item["name"], folder_is_book, gen),
+        )
+        folder_id = int(cur.lastrowid)
+    if not item["is_book"] or not ranked:
+        return
+    parent_name = parent.rsplit("/", 1)[-1] if parent else ""
+    if len(ranked) == 1:
+        primary = ranked[0][2]
+        _upsert_one_book(
+            conn,
+            book_rel=rel,
+            folder_id=folder_id,
+            folder_name=item["name"],
+            title_hint=item["name"],
+            parent_name=parent_name,
+            primary=primary,
+            attachments=item["files"],
+            sources=[{"path": primary.path, "ext": os.path.splitext(primary.name)[1].lower()}],
+            gen=gen,
+            tasks=tasks,
+            file_level=False,
+        )
+        return
+    # 多格式：每种格式一条记录；书名仍用文件夹名，避免卡片显示成 book.epub 的文件名
+    for _, _, entry in ranked:
+        ext = os.path.splitext(entry.name)[1].lower()
+        book_rel = join_rel(rel, entry.name)
+        _upsert_one_book(
+            conn,
+            book_rel=book_rel,
+            folder_id=folder_id,
+            folder_name=item["name"],
+            title_hint=item["name"],
+            parent_name=parent_name,
+            primary=entry,
+            attachments=[entry],
+            sources=[{"path": entry.path, "ext": ext}],
+            gen=gen,
+            tasks=tasks,
+            file_level=True,
         )
 
 

@@ -30,7 +30,7 @@
         <button class="primary" :disabled="!picked.size" @click="askMove">移动到…{{ picked.size ? `（${picked.size}）` : "" }}</button>
         <button class="danger" :disabled="!picked.size" @click="removeBooks">删除所选</button>
         <button class="danger" :disabled="!picked.size" @click="renamePicked">重命名标记</button>
-        <button class="ghost" @click="scan">扫描书库</button>
+        <button class="ghost" @click="scan">{{ scanLabel }}</button>
         <button class="danger" @click="clearRecords">清空扫描记录</button>
       </div>
       <div v-else class="toolbar-actions">
@@ -44,7 +44,7 @@
             <button class="ghost" @click="runMore(() => load(1))">查询</button>
             <button class="ghost" :disabled="!selectedFolder" @click="runMore(renameFolder)">重命名</button>
             <button class="danger" :disabled="!selectedFolder" @click="runMore(removeFolder)">清除空文件夹</button>
-            <button class="ghost" @click="runMore(scan)">扫描书库</button>
+            <button class="ghost" @click="runMore(scan)">{{ scanLabel }}</button>
             <button class="danger" @click="runMore(clearRecords)">清空扫描记录</button>
           </div>
         </details>
@@ -96,7 +96,7 @@
               v-for="book in books"
               :key="book.id"
               class="poster-card"
-              :class="{ picked: picked.has(book.id), conflict: book.name_conflict, pending: !hasFormat(book.primary_format) }"
+              :class="{ picked: picked.has(book.id), conflict: book.name_conflict, pending: !bookHasFormat(book) }"
               draggable="true"
               @dragstart="drag($event, book.id)"
               @click="toggle(book.id)"
@@ -104,18 +104,17 @@
               <span class="poster-cover">
                 <input type="checkbox" :checked="picked.has(book.id)" @click.stop @change="toggle(book.id)" />
                 <img
-                  v-if="!hiddenCovers[book.id]"
                   class="cover"
-                  :src="`/api/covers/${book.id}?store=${store}`"
+                  :class="{ placeholder: hiddenCovers[book.id] }"
+                  :src="hiddenCovers[book.id] ? defaultCover : coverUrl(book.id, store)"
                   alt=""
                   draggable="false"
                   loading="lazy"
                   @error="hiddenCovers[book.id] = true"
                 />
-                <span v-else class="cover placeholder">无封面</span>
                 <span class="poster-detail">
                   <span class="fact-size">大小 {{ formatSize(book.size) }}</span>
-                  <span class="fact-format" :class="{ 'pending-format': !hasFormat(book.primary_format) }">格式 {{ hasFormat(book.primary_format) ? formatLabel(book.primary_format) : "待删除" }}</span>
+                  <span class="fact-format" :class="{ 'pending-format': !bookHasFormat(book) }">格式 {{ bookHasFormat(book) ? formatLabel(bookFormats(book)) : "待删除" }}</span>
                   <span class="fact-author">作者 {{ book.authors_text || "—" }}</span>
                   <span v-if="book.series" class="poster-series">{{ book.series }} #{{ book.series_index }}</span>
                   <span v-if="book.suggested_category" class="poster-suggest">推荐 {{ book.suggested_category }}</span>
@@ -154,29 +153,28 @@
             </tr>
           </thead>
           <tbody>
-            <tr v-for="book in books" :key="book.id" class="book-row" :class="{ conflict: book.name_conflict, 'bad-title': book.title_issue }" draggable="true" @dragstart="drag($event, book.id)">
+            <tr v-for="book in books" :key="book.id" class="book-row" :class="{ conflict: book.name_conflict, 'bad-title': book.title_issue === 'brackets' }" draggable="true" @dragstart="drag($event, book.id)">
               <td><input type="checkbox" :checked="picked.has(book.id)" @change="toggle(book.id)" /></td>
               <td class="cover-cell">
                 <img
-                  v-if="!hiddenCovers[book.id]"
                   class="cover"
-                  :src="`/api/covers/${book.id}?store=${store}`"
+                  :class="{ placeholder: hiddenCovers[book.id] }"
+                  :src="hiddenCovers[book.id] ? defaultCover : coverUrl(book.id, store)"
                   alt=""
                   loading="lazy"
                   @error="hiddenCovers[book.id] = true"
                 />
-                <span v-else class="cover placeholder">无封面</span>
               </td>
               <td>
-                <button class="book-title" :class="{ bad: book.title_issue }" @click="detailId = book.id">{{ book.title || "未命名" }}</button>
+                <button class="book-title" :class="{ bad: book.title_issue === 'brackets' }" @click="detailId = book.id">{{ book.title || "未命名" }}</button>
                 <span v-if="book.name_conflict" class="mark">同名</span>
-                <span v-if="book.title_issue" class="mark bad">{{ book.title_issue === "pinyin" ? "拼音" : "《》" }}</span>
-                <button v-if="book.title_issue" type="button" class="rename-one" :title="`改为「${book.title_suggestion}」`" @click="renameMarked([book])">重命名</button>
+                <span v-if="book.title_issue === 'brackets'" class="mark bad">《》</span>
+                <button v-if="book.title_issue === 'brackets'" type="button" class="rename-one" :title="`改为「${book.title_suggestion}」`" @click="renameMarked([book])">重命名</button>
                 <div class="muted" v-if="book.series">{{ book.series }} #{{ book.series_index }}</div>
               </td>
               <td class="clip">{{ book.authors_text || "—" }}</td>
               <td class="clip">{{ formatSize(book.size) }}</td>
-              <td class="clip">{{ formatLabel(book.primary_format) }}</td>
+              <td class="clip">{{ formatLabel(bookFormats(book)) }}</td>
               <td class="path">{{ book.relative_path }}</td>
             </tr>
           </tbody>
@@ -197,8 +195,8 @@
       <div class="modal">
         <h2>{{ dialogTitle }}</h2>
         <p v-if="dialog === 'move'">把选中的 {{ moveIds.length }} 本图书从书库手动移到 {{ categoryShare || "书库" }} 下，例如 {{ categoryShare || "书库" }}/小说。</p>
-        <p v-else-if="dialog === 'tags'" class="muted">只改选中图书的标签，并把改过的标签写回各自文件夹的 metadata.opf。书名、作者和其他内容不动。没有该文件会新建。</p>
-        <p v-else-if="dialog === 'replace'" class="muted">把选中的 {{ picked.size }} 本里，书名或作者中的文字换成新的，并回写 metadata.opf。不改文件夹名，也不改电子书正文。没有该文件会新建。</p>
+        <p v-else-if="dialog === 'tags'" class="muted">只改选中图书的标签，并写回各自主格式文件。同书其他格式、未选中的图书都不改。</p>
+        <p v-else-if="dialog === 'replace'" class="muted">把选中的 {{ picked.size }} 本里，书名或作者中的文字换成新的，并写回各自主格式文件。同书其他格式、未选中的图书都不改。</p>
         <p v-else class="muted">分类文件夹建在 {{ categoryShare || "书库" }} 下，不会建到某一本书里面。</p>
         <template v-if="dialog === 'tags'">
           <label class="field">方式
@@ -352,7 +350,7 @@ import BookDrawer from "../components/BookDrawer.vue";
 import FolderTree from "../components/FolderTree.vue";
 import Pager from "../components/Pager.vue";
 import SuggestTree from "../components/SuggestTree.vue";
-import { api, ApiError, waitJob, type BookRow, type FolderNode } from "../api";
+import { api, ApiError, coverUrl, defaultCover, waitJob, type BookRow, type FolderNode } from "../api";
 import { scrollPageBottom, scrollPageTop } from "../scroll";
 
 const props = defineProps<{ unclassified?: boolean; organized?: boolean }>();
@@ -364,11 +362,12 @@ const searchPlaceholder = computed(() =>
   unclassified.value ? "搜索书名、作者、标签、路径、推荐分类" : "搜索书名、作者、标签、路径",
 );
 const store = computed(() => (organized.value ? "shelf" : "library"));
+const scanLabel = computed(() => (organized.value ? "扫描已整理" : "扫描未分类"));
 const books = ref<BookRow[]>([]);
 const hiddenCovers = reactive<Record<number, boolean>>({});
 const total = ref(0);
 const page = ref(1);
-const pageSize = 100;
+const pageSize = 1000;
 const listingQuery = ref("");
 const listingSuggest = ref("");
 const q = ref("");
@@ -390,13 +389,24 @@ const pagePartial = computed(() => books.value.some((book) => picked.value.has(b
 const detailId = ref<number | null>(null);
 const message = ref("");
 const error = ref(false);
-function hasFormat(value: string | null | undefined) {
-  return !!(value || "").replace(/^\./, "").trim();
+function bookFormats(book: { formats?: string[]; primary_format?: string | null }) {
+  const listed = (book.formats || []).map((item) => item.replace(/^\./, "").trim().toLowerCase()).filter(Boolean);
+  if (listed.length) return listed;
+  const fallback = (book.primary_format || "").replace(/^\./, "").trim().toLowerCase();
+  return fallback ? [fallback] : [];
 }
 
-function formatLabel(value: string | null | undefined) {
+function formatLabel(value: string | null | undefined | string[]) {
+  if (Array.isArray(value)) {
+    const labels = value.map((item) => item.replace(/^\./, "").trim().toUpperCase()).filter(Boolean);
+    return labels.length ? labels.join(" · ") : "—";
+  }
   const text = (value || "").replace(/^\./, "").trim();
   return text ? text.toUpperCase() : "—";
+}
+
+function bookHasFormat(book: { formats?: string[]; primary_format?: string | null }) {
+  return bookFormats(book).length > 0;
 }
 
 function formatSize(size: number | null | undefined) {
@@ -660,7 +670,7 @@ async function load(next = page.value) {
   const refreshSelection = unclassified.value || organized.value;
   const selected = refreshSelection ? new Set<number>() : new Set(picked.value);
   for (const book of data.items) {
-    if (!hasFormat(book.primary_format)) selected.add(book.id);
+    if (!bookHasFormat(book)) selected.add(book.id);
   }
   picked.value = selected;
   if (refreshSelection) {
@@ -794,7 +804,7 @@ async function confirmTags() {
 
 async function writeTags() {
   if (!picked.value.size) return;
-  if (!window.confirm(`把选中的 ${picked.value.size} 本标签写回各自文件夹的 metadata.opf？没有该文件会新建。`)) return;
+  if (!window.confirm(`把选中的 ${picked.value.size} 本标签写回各自主格式文件？同书其他格式、未选中的图书不会改动。`)) return;
   await act(async () => {
     const result = await api<{ written: number; failed: { error: string }[] }>(`/api/books/write-tags?store=${store.value}`, {
       method: "POST",
@@ -808,7 +818,7 @@ async function writeTags() {
 
 async function renamePicked() {
   if (!picked.value.size) return;
-  if (!window.confirm(`检查选中的 ${picked.value.size} 本，把书名含《》或拼音的改掉，回写书名和标签，并在名称不长时重命名文件夹？`)) return;
+  if (!window.confirm(`检查选中的 ${picked.value.size} 本，把书名含《》的改掉，并回写电子书源数据（不改文件夹和文件名）？`)) return;
   await act(async () => {
     const result = await api<{ renamed: number; written: number; failed: { error: string }[] }>(`/api/books/rename-titles?store=${store.value}`, {
       method: "POST",
@@ -816,7 +826,7 @@ async function renamePicked() {
     });
     const failed = result.failed?.length || 0;
     if (!result.renamed && !result.written && !failed) {
-      message.value = "选中的书里没有带《》或拼音的书名";
+      message.value = "选中的书里没有带《》的书名";
       error.value = true;
       return;
     }
@@ -849,16 +859,20 @@ function stripLeadingNumber(title: string) {
   const text = (title || "").trim();
   const matched = text.match(/^[0-9０-９]+/);
   if (!matched) return "";
-  let rest = text.slice(matched[0].length);
+  const digits = matched[0];
+  let rest = text.slice(digits.length);
   if (/^[-－~～][0-9０-９]/.test(rest)) return "";
+  const hasSeparator = /^[ \t._．、·•+#\-－]+/.test(rest);
+  const padded = digits.length >= 2 && /^[0０]/.test(digits);
+  if (!hasSeparator && !padded) return "";
   rest = rest.replace(/^[ \t._．、·•+#\-－]+/, "").trim();
   return rest;
 }
 
 async function renameMarked(rows: BookRow[]) {
-  const marked = rows.filter((book) => book.title_issue);
+  const marked = rows.filter((book) => book.title_issue === "brackets");
   if (!marked.length) {
-    message.value = "选中的书里没有带《》或拼音的书名";
+    message.value = "选中的书里没有带《》的书名";
     error.value = true;
     return;
   }
@@ -1194,8 +1208,8 @@ async function removeFolder() {
 
 async function scan() {
   await act(async () => {
-    const job = await api<{ id: number }>("/api/jobs/scan", { method: "POST" });
-    message.value = "正在扫描，已入库的书可以先搜索";
+    const job = await api<{ id: number }>(`/api/jobs/scan?store=${store.value}`, { method: "POST" });
+    message.value = organized.value ? "正在扫描已整理目录" : "正在扫描未分类目录";
     const done = await waitJob(job.id);
     message.value = done.message || done.status;
     error.value = done.status !== "completed";

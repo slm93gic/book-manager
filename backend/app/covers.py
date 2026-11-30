@@ -79,8 +79,6 @@ def _directory_is_book(directory: str, extensions: set[str]) -> bool:
             for entry in scan:
                 if not entry.is_file(follow_symlinks=False):
                     continue
-                if entry.name.lower() == "metadata.opf":
-                    return True
                 ext = os.path.splitext(entry.name)[1].lower().lstrip(".")
                 if ext in extensions:
                     return True
@@ -106,26 +104,37 @@ def _nested_cover(directory: str, extensions: set[str]) -> str | None:
 
 def _find_source(root: str, folder: str, files, extensions: set[str], classify_root: str = "", classify_share: str = "") -> tuple[str, str] | None:
     folder_abs = placed_path(root, classify_root, classify_share, folder)
-    named = _named_cover(folder_abs) or _nested_cover(folder_abs, extensions)
+    # 多格式拆成文件级图书时，relative_path 指向具体文件，封面仍在父目录
+    cover_dir = os.path.dirname(folder_abs) if os.path.isfile(folder_abs) else folder_abs
+    named = _named_cover(cover_dir) or _nested_cover(cover_dir, extensions)
     if named:
         return named, "image"
     images = []
-    primary = None
+    ebook_candidates: list[tuple[int, str, str]] = []
+    rank = {".epub": 0, ".pdf": 1, ".mobi": 2, ".azw3": 3, ".azw": 4, ".azw4": 5}
     for row in files:
         ext = (row["ext"] or "").lower()
+        if ext and not ext.startswith("."):
+            ext = "." + ext
         path = placed_path(root, classify_root, classify_share, row["relative_path"])
         name = row["relative_path"].rsplit("/", 1)[-1].lower()
         if ext in {".jpg", ".jpeg", ".png", ".webp"}:
             images.append((0 if name == "cover.jpg" else 1 if "cover" in name else 2, name, path))
-        if row["is_primary"]:
-            primary = (ext, path)
+        if ext in rank:
+            # 主格式优先，同优先级按格式排序；同书多格式时依次尝试取封面
+            primary_boost = 0 if row["is_primary"] else 10
+            ebook_candidates.append((primary_boost + rank[ext], ext, path))
     images.sort()
     if images:
         return images[0][2], "image"
-    if primary and primary[0] == ".epub":
-        return primary[1], "epub"
-    if primary and primary[0] == ".pdf":
-        return primary[1], "pdf"
+    ebook_candidates.sort()
+    for _, ext, path in ebook_candidates:
+        if ext == ".epub":
+            return path, "epub"
+        if ext == ".pdf":
+            return path, "pdf"
+        if ext in {".mobi", ".azw", ".azw3", ".azw4"}:
+            return path, "mobi"
     return None
 
 
@@ -140,6 +149,11 @@ def _write_thumb(source: tuple[str, str], dest: Path) -> None:
         raw = _epub_cover_bytes(path)
         if not raw:
             raise FileNotFoundError("epub 没有封面")
+        image = Image.open(io.BytesIO(raw))
+    elif kind == "mobi":
+        raw = _mobi_cover_bytes(path)
+        if not raw:
+            raise FileNotFoundError("mobi 没有封面")
         image = Image.open(io.BytesIO(raw))
     else:
         _write_pdf_thumb(path, dest)
@@ -163,6 +177,81 @@ def _epub_cover_bytes(path: str) -> bytes | None:
             return zf.read(names[0])
     except (OSError, zipfile.BadZipFile):
         return None
+
+
+def _mobi_cover_bytes(path: str) -> bytes | None:
+    """从 MOBI/AZW/AZW3 的 PalmDB 记录里取出封面图（EXTH 201/202）。"""
+    try:
+        with open(path, "rb") as fh:
+            data = fh.read()
+    except OSError:
+        return None
+    if len(data) < 86:
+        return None
+    nrec = int.from_bytes(data[76:78], "big")
+    if nrec < 2 or 78 + nrec * 8 > len(data):
+        return None
+    offsets = [int.from_bytes(data[78 + i * 8 : 82 + i * 8], "big") for i in range(nrec)]
+    r0_start = offsets[0]
+    r0_end = offsets[1] if nrec > 1 else len(data)
+    if not (0 <= r0_start < r0_end <= len(data)):
+        return None
+    record0 = data[r0_start:r0_end]
+    at = record0.find(b"MOBI")
+    if at < 0 or at + 0x70 > len(record0):
+        return None
+    header_len = int.from_bytes(record0[at + 4 : at + 8], "big")
+    if header_len < 0x6C:
+        return None
+    first_image = int.from_bytes(record0[at + 0x6C : at + 0x70], "big")
+    cover_off = None
+    thumb_off = None
+    exth_at = at + header_len
+    has_exth = at + 0x84 <= len(record0) and (int.from_bytes(record0[at + 0x80 : at + 0x84], "big") & 0x40)
+    if has_exth and exth_at + 12 <= len(record0) and record0[exth_at : exth_at + 4] == b"EXTH":
+        count = int.from_bytes(record0[exth_at + 8 : exth_at + 12], "big")
+        pos = exth_at + 12
+        for _ in range(min(count, 200)):
+            if pos + 8 > len(record0):
+                break
+            kind = int.from_bytes(record0[pos : pos + 4], "big")
+            length = int.from_bytes(record0[pos + 4 : pos + 8], "big")
+            if length < 8 or pos + length > len(record0):
+                break
+            payload = record0[pos + 8 : pos + length]
+            if kind == 201 and len(payload) >= 4 and cover_off is None:
+                cover_off = int.from_bytes(payload[:4], "big")
+            elif kind == 202 and len(payload) >= 4 and thumb_off is None:
+                thumb_off = int.from_bytes(payload[:4], "big")
+            pos += length
+    for offset in (cover_off, thumb_off):
+        if offset is None:
+            continue
+        index = first_image + offset
+        if index < 0 or index >= nrec:
+            continue
+        start = offsets[index]
+        end = offsets[index + 1] if index + 1 < nrec else len(data)
+        if not (0 <= start < end <= len(data)):
+            continue
+        blob = data[start:end]
+        if _looks_like_image(blob):
+            return blob
+    return None
+
+
+def _looks_like_image(blob: bytes) -> bool:
+    if len(blob) < 8:
+        return False
+    if blob.startswith(b"\xff\xd8\xff"):
+        return True
+    if blob.startswith(b"\x89PNG\r\n\x1a\n"):
+        return True
+    if blob.startswith((b"GIF87a", b"GIF89a")):
+        return True
+    if blob.startswith(b"RIFF") and blob[8:12] == b"WEBP":
+        return True
+    return False
 
 
 def _write_pdf_thumb(path: str, dest: Path) -> None:

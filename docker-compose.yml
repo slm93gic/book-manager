@@ -8,6 +8,6 @@ services:
       BOOK_MANAGER_DATA: /data
     volumes:
       - /volume2/docker/book-manager/data:/data
-      - /volume3/书库:/library
+      - /volume3/测试书库:/library
       - /volume3/books:/shelf
     restart: unless-stopped

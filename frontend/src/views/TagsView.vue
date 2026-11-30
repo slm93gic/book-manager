@@ -1,7 +1,7 @@
 <template>
   <section class="page">
     <h1>标签</h1>
-    <p class="muted">重命名和合并会锁定相关图书的标签，并写回每本书文件夹里的 metadata.opf，避免下次扫描覆盖。</p>
+    <p class="muted">重命名和合并会锁定相关图书的标签，并写回各自主格式文件，避免下次扫描覆盖。未涉及的图书和其他格式不改。</p>
     <table class="plain panel">
       <thead><tr><th>标签</th><th>数量</th><th></th></tr></thead>
       <tbody>

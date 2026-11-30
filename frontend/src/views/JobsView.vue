@@ -5,6 +5,7 @@
       <p v-if="total" class="stat-line"><strong>{{ total }}</strong> 个</p>
     </header>
     <div class="toolbar compact">
+      <button class="ghost" :disabled="loading" @click="load()">刷新</button>
       <button class="danger" @click="clearRecords">清空扫描记录</button>
     </div>
     <p v-if="message" class="notice error">{{ message }}</p>
@@ -36,7 +37,7 @@
 </template>
 
 <script setup lang="ts">
-import { onMounted, onUnmounted, ref } from "vue";
+import { onMounted, ref } from "vue";
 import Pager from "../components/Pager.vue";
 import { api, ApiError, type Job } from "../api";
 
@@ -45,6 +46,7 @@ const page = ref(1);
 const total = ref(0);
 const pageSize = 10;
 const message = ref("");
+const loading = ref(false);
 const names: Record<string, string> = { scan: "扫描", move: "移动", delete: "删除", rules: "整理", replace: "替换" };
 const labels: Record<string, string> = {
   queued: "排队中",
@@ -66,20 +68,27 @@ function percent(job: Job) {
   if (!total || Number.isNaN(done)) return null;
   return Math.max(0, Math.min(100, Math.round((done / total) * 100)));
 }
-let timer = 0;
 
 async function load(next = page.value) {
-  const wanted = Math.max(1, next);
-  const data = await api<{ items: Job[]; total: number }>(`/api/jobs?page=${wanted}&page_size=${pageSize}`);
-  const pages = Math.max(1, Math.ceil(data.total / pageSize));
-  if (wanted > pages) {
-    page.value = pages;
-    await load(pages);
-    return;
+  loading.value = true;
+  message.value = "";
+  try {
+    const wanted = Math.max(1, next);
+    const data = await api<{ items: Job[]; total: number }>(`/api/jobs?page=${wanted}&page_size=${pageSize}`);
+    const pages = Math.max(1, Math.ceil(data.total / pageSize));
+    if (wanted > pages) {
+      page.value = pages;
+      await load(pages);
+      return;
+    }
+    jobs.value = data.items;
+    total.value = data.total;
+    page.value = wanted;
+  } catch (err) {
+    message.value = err instanceof ApiError ? err.message : "加载失败";
+  } finally {
+    loading.value = false;
   }
-  jobs.value = data.items;
-  total.value = data.total;
-  page.value = wanted;
 }
 
 async function clearRecords() {
@@ -105,7 +114,5 @@ async function command(job: Job, name: string) {
 
 onMounted(() => {
   load();
-  timer = window.setInterval(load, 1500);
 });
-onUnmounted(() => window.clearInterval(timer));
 </script>

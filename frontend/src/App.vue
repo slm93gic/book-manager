@@ -53,7 +53,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref, watch } from "vue";
+import { computed, onMounted, ref, watch } from "vue";
 import { useRoute, useRouter } from "vue-router";
 import { api, type Job } from "./api";
 
@@ -63,8 +63,6 @@ const bare = computed(() => route.path === "/login");
 const navCollapsed = ref(localStorage.getItem("bm_nav_collapsed") === "1");
 watch(navCollapsed, (value) => localStorage.setItem("bm_nav_collapsed", value ? "1" : "0"));
 const active = ref<Job[]>([]);
-let timer = 0;
-let source: EventSource | null = null;
 
 const labels: Record<string, string> = {
   queued: "排队中",
@@ -109,16 +107,13 @@ onMounted(async () => {
   const status = await api<{ has_password: boolean; logged_in: boolean }>("/api/auth/status");
   if (!status.logged_in && route.path !== "/login") router.replace("/login");
   if (status.logged_in && route.path === "/login") router.replace("/unclassified");
-  timer = window.setInterval(refresh, 2000);
-  if (status.logged_in) {
-    source = new EventSource("/api/jobs/stream");
-    source.onmessage = () => refresh();
-  }
-  refresh();
+  if (status.logged_in) refresh();
 });
 
-onUnmounted(() => {
-  window.clearInterval(timer);
-  source?.close();
-});
+watch(
+  () => route.path,
+  () => {
+    if (!bare.value) refresh();
+  },
+);
 </script>
