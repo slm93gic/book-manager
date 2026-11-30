@@ -203,7 +203,7 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
                     share = db.setting("classify_share").strip().strip("/")
                     row = (
                         conn.execute(
-                            "SELECT id, relative_path, name, is_classified FROM folders WHERE relative_path=? AND missing=0",
+                            "SELECT id, relative_path, name, is_classified, books_hidden FROM folders WHERE relative_path=? AND missing=0",
                             (share,),
                         ).fetchone()
                         if share
@@ -211,7 +211,7 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
                     )
                 else:
                     row = conn.execute(
-                        "SELECT id, relative_path, name, is_classified FROM folders WHERE relative_path=''"
+                        "SELECT id, relative_path, name, is_classified, books_hidden FROM folders WHERE relative_path=''"
                     ).fetchone()
             payload["root"] = dict(row) if row else None
         return payload
@@ -660,6 +660,7 @@ class FolderPatch(BaseModel):
     name: str | None = None
     is_classified: bool | None = None
     cascade: bool | None = None
+    books_hidden: bool | None = None
 
 
 class BookPatch(BaseModel):

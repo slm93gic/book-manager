@@ -181,6 +181,30 @@ a { color: inherit; }
   animation: sweep 1.25s linear infinite;
 }
 .job-ops { display: flex; gap: 8px; margin: 8px 0; }
+.rename-progress {
+  display: grid;
+  gap: 8px;
+  max-width: 720px;
+  margin: 0 0 16px;
+  padding: 12px 16px;
+  border-radius: 16px;
+  background: #ecfdf5;
+  color: #047857;
+  box-shadow: 0 12px 32px rgba(16, 185, 129, 0.12);
+}
+.rename-progress .job-meter { width: 100%; }
+.rename-progress .job-track { background: #d1fae5; }
+.rename-progress .job-fill {
+  background: #10b981;
+}
+.rename-progress .job-fill::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(90deg, transparent, rgba(255, 255, 255, 0.55), transparent);
+  animation: sweep 1.25s linear infinite;
+}
+.rename-progress .muted { margin: 0; color: #047857; font-size: 12px; }
 .page { padding: 24px; }
 .dup-page { padding-bottom: 84px; }
 .dup-hero, .page-head { margin-bottom: 18px; }
@@ -564,7 +588,7 @@ input[type="checkbox"] { accent-color: var(--accent); }
 }
 .dir-panel input { width: 100%; margin-bottom: 8px; }
 .dir-options { max-height: 280px; overflow: auto; display: flex; flex-direction: column; gap: 4px; }
-.dir-options button {
+.dir-options > button {
   border: 0;
   background: transparent;
   text-align: left;
@@ -572,7 +596,7 @@ input[type="checkbox"] { accent-color: var(--accent); }
   border-radius: 12px;
   color: #1f2937;
 }
-.dir-options button.on { background: #eef2ff; color: #4338ca; }
+.dir-options > button.on { background: #eef2ff; color: #4338ca; }
 .tree { padding: 10px; max-height: calc(100vh - 210px); overflow: auto; }
 .list { padding: 0 0 8px; max-height: calc(100vh - 210px); overflow: auto; }
 .tree-item {
@@ -604,12 +628,48 @@ input[type="checkbox"] { accent-color: var(--accent); }
   cursor: pointer;
 }
 .tree-toggle.tree-leaf { display: inline-grid; place-items: center; pointer-events: none; }
+.tree-name { flex: 1; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.tree-eye {
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  flex: none;
+  line-height: 1;
+  font-size: 14px;
+  cursor: pointer;
+  opacity: 0.72;
+}
+.tree-eye:hover { background: #e2e8f0; opacity: 1; }
+.tree-eye.off { opacity: 0.9; }
+.tree-item.dimmed .tree-name { color: var(--muted); }
 .suggest-tree .tree-item { min-width: 0; }
 .suggest-name { flex: 1; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .suggest-count { flex: none; color: var(--muted); font-size: 11px; }
 .tree-item.active { background: #eef2ff; color: #4338ca; }
 .tree-item.over { background: #e0e7ff; }
 .tree-children { margin-left: 16px; }
+.dir-option-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  border-radius: 8px;
+}
+.dir-option-row.on { background: #eef2ff; }
+.dir-option-row.dimmed .dir-option { color: var(--muted); }
+.dir-option {
+  flex: 1;
+  min-width: 0;
+  text-align: left;
+  border: 0;
+  background: transparent;
+  padding: 8px 10px;
+  border-radius: 8px;
+  cursor: pointer;
+}
+.dir-option.on { color: #4338ca; }
 .list-tools {
   position: sticky;
   top: 0;

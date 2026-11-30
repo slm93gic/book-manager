@@ -6,12 +6,11 @@
     </header>
     <div class="dup-delete-bar">
       <span class="dup-selected">已选 <strong>{{ picked.size }}</strong> 本</span>
-      <button class="danger" :disabled="blocked || !picked.size" @click="removeBooks">{{ busy ? "处理中…" : "删除所选" }}</button>
+      <button class="danger" :disabled="!picked.size" @click="removeBooks">删除所选</button>
     </div>
     <p v-if="message" class="notice" :class="{ error }">{{ message }}</p>
-    <p v-if="listLoading || busy" class="dup-loading"><span class="btn-spinner dark" aria-hidden="true"></span>{{ listLoading ? "加载中…" : "操作进行中…" }}</p>
-    <Pager v-if="groupCount" top :page="page" :total="groupCount" :page-size="pageSize" unit="组" :disabled="blocked" @change="load" />
-    <p v-if="!groupCount && !listLoading" class="empty">没有重复图书。</p>
+    <Pager v-if="groupCount" top :page="page" :total="groupCount" :page-size="pageSize" unit="组" @change="load" />
+    <p v-if="!groupCount" class="empty">没有重复图书。</p>
     <article v-for="group in groups" :key="group.label + group.books[0].id" class="panel dup-group">
       <div class="dup-head">
         <div class="dup-title">
@@ -20,8 +19,8 @@
         </div>
         <div class="dup-actions">
           <span class="dup-picked">已选 {{ groupPicked(group) }} 本</span>
-          <button class="danger" :disabled="blocked || !groupPicked(group)" @click="removeGroup(group)">删除所选</button>
-          <button class="ghost" :disabled="blocked" @click="ignoreGroup(group)">忽视</button>
+          <button class="danger" :disabled="!groupPicked(group)" @click="removeGroup(group)">删除所选</button>
+          <button class="ghost" @click="ignoreGroup(group)">忽视</button>
         </div>
       </div>
       <div class="dup-cards">
@@ -55,7 +54,7 @@
         </article>
       </div>
     </article>
-    <Pager v-if="groupCount" :page="page" :total="groupCount" :page-size="pageSize" unit="组" :disabled="blocked" @change="load" />
+    <Pager v-if="groupCount" :page="page" :total="groupCount" :page-size="pageSize" unit="组" @change="load" />
     <BookDrawer :book-id="detailId" :store="store" @close="detailId = null" @saved="load" />
   </section>
 </template>
@@ -79,9 +78,6 @@ const hiddenCovers = reactive<Record<number, boolean>>({});
 const detailId = ref<number | null>(null);
 const message = ref("");
 const error = ref(false);
-const listLoading = ref(false);
-const busy = ref(false);
-const blocked = computed(() => listLoading.value || busy.value);
 
 interface DuplicateBook {
   id: number;
@@ -181,7 +177,6 @@ function toggle(id: number) {
 
 async function load(next = page.value) {
   const wanted = Math.max(1, next);
-  listLoading.value = true;
   try {
     const data = await api<{ groups: typeof groups.value; group_count: number; book_count: number; page: number }>(
       `/api/books/duplicates?store=${store.value}&page=${wanted}&page_size=${pageSize}`,
@@ -209,22 +204,16 @@ async function load(next = page.value) {
   } catch (err) {
     message.value = err instanceof ApiError ? err.message : "加载失败";
     error.value = true;
-  } finally {
-    listLoading.value = false;
   }
 }
 
 async function runBusy(fn: () => Promise<void>) {
-  if (busy.value) return;
-  busy.value = true;
   error.value = false;
   try {
     await fn();
   } catch (err) {
     message.value = err instanceof ApiError ? err.message : "操作失败";
     error.value = true;
-  } finally {
-    busy.value = false;
   }
 }
 

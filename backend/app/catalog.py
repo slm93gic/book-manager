@@ -740,7 +740,7 @@ def list_folders(db: Database, parent_id: int | None, classify: bool = False) ->
             parent_id = root["id"]
         rows = conn.execute(
             """
-            SELECT id, relative_path, name, is_classified
+            SELECT id, relative_path, name, is_classified, books_hidden
             FROM folders
             WHERE parent_id=? AND missing=0 AND is_book=0
             ORDER BY name COLLATE NOCASE
@@ -817,6 +817,13 @@ def update_folder(db: Database, folder_id: int, payload: dict) -> dict:
                 ).fetchall()
                 ids = [row["id"] for row in rows]
             conn.executemany("UPDATE folders SET is_classified=? WHERE id=?", [(value, item) for item in ids])
+        if "books_hidden" in payload:
+            if folder["relative_path"] == "":
+                raise ValueError("不能隐藏书库根目录")
+            conn.execute(
+                "UPDATE folders SET books_hidden=? WHERE id=?",
+                (1 if payload["books_hidden"] else 0, folder_id),
+            )
         if payload.get("name") and payload["name"] != folder["name"]:
             error = name_error(payload["name"])
             if error:
@@ -1374,7 +1381,7 @@ def _like_term(term: str) -> tuple[str, list]:
     return clause, [pattern] * len(_SEARCH_COLUMNS)
 
 
-def _filters(conn_unused, args: dict, config: dict) -> tuple[str, list]:
+def _filters(conn, args: dict, config: dict) -> tuple[str, list]:
     clauses = ["b.missing=0"]
     params: list = []
     if args.get("folder_id"):
@@ -1436,6 +1443,19 @@ def _filters(conn_unused, args: dict, config: dict) -> tuple[str, list]:
         clause, extra = _like_term(term)
         clauses.append(clause)
         params.extend(extra)
+    if conn is not None and not args.get("include_hidden"):
+        hidden = conn.execute(
+            """
+            SELECT relative_path FROM folders
+            WHERE missing=0 AND is_book=0 AND books_hidden=1 AND ifnull(relative_path, '')!=''
+            """
+        ).fetchall()
+        for row in hidden:
+            prefix = str(row["relative_path"] or "").strip("/")
+            if not prefix:
+                continue
+            clauses.append("NOT (b.relative_path=? OR substr(b.relative_path, 1, ?)=?)")
+            params.extend([prefix, len(prefix) + 1, prefix + "/"])
     return " AND ".join(clauses), params
 
 

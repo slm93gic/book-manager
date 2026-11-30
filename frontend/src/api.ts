@@ -86,4 +86,5 @@ export interface FolderNode {
   relative_path: string;
   name: string;
   is_classified: number;
+  books_hidden?: number;
 }

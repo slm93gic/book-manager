@@ -54,14 +54,6 @@
               <button type="button" class="ghost" @click="restoreAiField('title')">改回</button>
             </p>
           </div>
-          <div class="field">
-            <span class="field-name">文件名<span class="field-hint">不含扩展名；保存时只改主格式文件名，不改文件夹</span></span>
-            <input v-model="form.filename" />
-            <p v-if="aiOld('filename')" class="ai-old">
-              <span>原值 {{ displayAiValue(aiOld('filename')!) }}</span>
-              <button type="button" class="ghost" @click="restoreAiField('filename')">改回</button>
-            </p>
-          </div>
           <div class="detail-row">
             <div class="field">
               <span class="field-name">作者<label class="check"><input type="checkbox" v-model="form.lock_authors" />锁定</label></span>
@@ -125,7 +117,7 @@
               <button type="button" class="ghost" @click="restoreAiField('description')">改回</button>
             </p>
           </div>
-          <p class="muted detail-note">保存时把改过的书名、作者、标签、丛书、出版社、ISBN、简介写回主格式文件，并可改主格式文件名；不改文件夹与章节正文。</p>
+          <p class="muted detail-note">保存时把改过的书名、作者、标签、丛书、出版社、ISBN、简介写回主格式文件；不改文件夹、文件名与章节正文。</p>
           <p v-if="error" class="notice error">{{ error }}</p>
           <p v-if="notice" class="notice">{{ notice }}</p>
           <button class="primary" :disabled="saving || aiLoading" @click="save">
@@ -169,14 +161,12 @@ const showCover = ref(true);
 const aiLoading = ref(false);
 const saving = ref(false);
 const bookLoading = ref(false);
-const originalFilename = ref("");
 const aiModel = ref("");
-type AiFieldKey = "title" | "filename" | "authors" | "tags" | "series" | "series_index" | "publisher" | "isbn" | "description";
+type AiFieldKey = "title" | "authors" | "tags" | "series" | "series_index" | "publisher" | "isbn" | "description";
 type AiBefore = Record<AiFieldKey, string>;
 const aiBefore = ref<AiBefore | null>(null);
 const form = reactive({
   title: "",
-  filename: "",
   series: "",
   series_index: "",
   publisher: "",
@@ -188,19 +178,8 @@ const form = reactive({
   lock_series: false,
 });
 
-function primaryFilename(item: any) {
-  const files = item?.files || [];
-  const primary = files.find((file: any) => file.is_primary) || files[0];
-  const path = primary?.relative_path || item?.relative_path || "";
-  const name = String(path).split("/").pop() || "";
-  const dot = name.lastIndexOf(".");
-  return dot > 0 ? name.slice(0, dot) : name;
-}
-
 function fillForm(item: any) {
   form.title = item.title || "";
-  form.filename = primaryFilename(item);
-  originalFilename.value = form.filename;
   form.series = item.series || "";
   form.series_index = item.series_index || "";
   form.publisher = item.publisher || "";
@@ -262,7 +241,6 @@ function displayAiValue(value: string) {
 function snapshotBefore(): AiBefore {
   return {
     title: form.title,
-    filename: form.filename,
     authors: authors.value,
     tags: tags.value,
     series: form.series,
@@ -293,8 +271,6 @@ function restoreAiField(key: AiFieldKey) {
   if (key === "title") {
     form.title = before.title;
     form.lock_title = false;
-  } else if (key === "filename") {
-    form.filename = before.filename;
   } else if (key === "authors") {
     authors.value = before.authors;
     form.lock_authors = false;
@@ -336,19 +312,14 @@ async function aiSuggest() {
       publisher: string;
       isbn: string;
       description: string;
-      filename: string;
       model?: string;
     }>(`/api/books/${props.bookId}/ai-suggest?store=${props.store || "library"}`, { method: "POST" });
     const before = snapshotBefore();
-    const nextTitle = data.title || form.title;
-    const nextAuthors = (data.authors || []).join("、");
-    const nextTags = (data.tags || []).join("、");
-    const nextFilename = data.filename || form.filename;
-    form.title = nextTitle;
+    form.title = data.title || form.title;
     form.lock_title = true;
-    authors.value = nextAuthors;
+    authors.value = (data.authors || []).join("、");
     form.lock_authors = true;
-    tags.value = nextTags;
+    tags.value = (data.tags || []).join("、");
     form.lock_tags = true;
     form.series = data.series || "";
     form.series_index = data.series_index || "";
@@ -356,7 +327,6 @@ async function aiSuggest() {
     form.publisher = data.publisher || "";
     form.isbn = data.isbn || "";
     form.description = data.description || "";
-    form.filename = nextFilename;
     aiModel.value = data.model || "";
     aiBefore.value = before;
     notice.value = data.model ? `已用 ${data.model} 填入建议，原值在对应输入框下方` : "已填入 AI 建议，原值在对应输入框下方";
@@ -394,11 +364,8 @@ async function save() {
     lock_tags: form.lock_tags,
     lock_series: form.lock_series,
   };
-  if (form.filename.trim() && form.filename.trim() !== originalFilename.value) {
-    body.filename = form.filename.trim();
-  }
   try {
-    const saved = await api<{ meta_error?: string; opf_error?: string; file_rename_error?: string; file_renamed?: boolean }>(
+    const saved = await api<{ meta_error?: string; opf_error?: string }>(
       `/api/books/${props.bookId}?store=${props.store || "library"}`,
       {
         method: "PATCH",
@@ -406,10 +373,8 @@ async function save() {
       },
     );
     const metaError = saved?.meta_error || saved?.opf_error;
-    if (metaError || saved?.file_rename_error) {
-      error.value = [metaError && `回写源数据失败：${metaError}`, saved?.file_rename_error && `改文件名失败：${saved.file_rename_error}`]
-        .filter(Boolean)
-        .join("；");
+    if (metaError) {
+      error.value = `回写源数据失败：${metaError}`;
       emit("saved");
       return;
     }

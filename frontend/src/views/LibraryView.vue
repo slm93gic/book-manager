@@ -29,14 +29,14 @@
         <span class="spacer"></span>
         <button class="primary" :disabled="blocked || !picked.size" @click="askMove">移动到…{{ picked.size ? `（${picked.size}）` : "" }}</button>
         <button class="danger" :disabled="blocked || !picked.size" @click="removeBooks">删除所选</button>
-        <button class="danger" :disabled="!picked.size" @click="renamePicked">批量重命名</button>
+        <button class="danger" :disabled="!picked.size || !!opProgress" @click="renamePicked">批量重命名</button>
         <button class="ghost" :disabled="blocked" @click="scan">{{ scanLabel }}</button>
         <button class="danger" :disabled="blocked" @click="clearRecords">清空扫描记录</button>
       </div>
       <div v-else class="toolbar-actions">
         <button class="primary" :disabled="blocked || !picked.size" @click="askMove">移动到…{{ picked.size ? `（${picked.size}）` : "" }}</button>
-        <button class="ghost" :disabled="blocked || !picked.size" @click="askReplace">批量替换</button>
-        <button class="ghost" :disabled="!picked.size" @click="renamePicked">批量重命名</button>
+        <button class="ghost" :disabled="blocked || !picked.size || !!opProgress" @click="askReplace">批量替换</button>
+        <button class="ghost" :disabled="!picked.size || !!opProgress" @click="renamePicked">批量重命名</button>
         <button class="danger" :disabled="blocked || !picked.size" @click="removeBooks">删除所选</button>
         <span class="muted picked-count">已选 {{ picked.size }} / {{ total }} 本</span>
         <details ref="moreBox" class="more">
@@ -52,10 +52,25 @@
       </div>
     </div>
     <p v-if="message" class="notice" :class="{ error }">{{ message }}</p>
+    <div v-if="opProgress" class="rename-progress" data-status="running">
+      <div class="job-meter">
+        <span>{{ opProgress.label }} {{ opProgress.done }} / {{ opProgress.total }}</span>
+        <div
+          class="job-track"
+          role="progressbar"
+          :aria-valuenow="opPercent"
+          aria-valuemin="0"
+          aria-valuemax="100"
+        >
+          <div class="job-fill" :style="{ width: `${opPercent}%` }"></div>
+        </div>
+      </div>
+      <p class="muted">{{ opProgress.primaryLabel }} {{ opProgress.updated }} · 回写 {{ opProgress.written }} · 失败 {{ opProgress.failed }}</p>
+    </div>
     <p v-if="busy" class="page-loading-bar"><span class="btn-spinner dark" aria-hidden="true"></span>操作进行中…</p>
     <div class="split" :class="{ solo: !unclassified && !organized }">
       <SuggestTree v-if="unclassified" :items="suggestions" :selected="suggest" @select="chooseSuggest" />
-      <FolderTree v-else :key="route.path" ref="tree" :store="store" :selected-id="selectedFolder?.id ?? null" @select="choose" @drop-books="onDrop" />
+      <FolderTree v-else :key="route.path" ref="tree" :store="store" :selected-id="selectedFolder?.id ?? null" @select="choose" @drop-books="onDrop" @visibility="onFolderVisibility" />
       <div class="panel list" :aria-busy="listLoading || busy">
         <div v-if="listLoading" class="list-loading">
           <span class="btn-spinner dark" aria-hidden="true"></span>
@@ -72,7 +87,17 @@
               <input ref="dirSearch" v-model="dirQuery" :placeholder="unclassified ? '搜索推荐分类' : '搜索目录'" />
               <div class="dir-options">
                 <button type="button" :class="{ on: dirIsAll }" @click="pickDirAll">{{ unclassified ? "全部" : dirRootName }}</button>
-                <button v-for="item in filteredDirs" :key="item.key" type="button" :class="{ on: item.on }" @click="pickDir(item)">{{ item.label }}</button>
+                <div v-for="item in filteredDirs" :key="item.key" class="dir-option-row" :class="{ on: item.on, dimmed: !!item.folder?.books_hidden }">
+                  <button type="button" class="dir-option" :class="{ on: item.on }" @click="pickDir(item)">{{ item.label }}</button>
+                  <button
+                    v-if="organized && item.folder"
+                    type="button"
+                    class="tree-eye"
+                    :class="{ off: !!item.folder.books_hidden }"
+                    :title="item.folder.books_hidden ? '显示该目录图书' : '隐藏该目录图书'"
+                    @click.stop="toggleFolderVisibility(item.folder)"
+                  >{{ item.folder.books_hidden ? "🙈" : "👁" }}</button>
+                </div>
                 <p v-if="!filteredDirs.length" class="muted">没有匹配的{{ unclassified ? "推荐分类" : "目录" }}</p>
               </div>
             </div>
@@ -357,7 +382,7 @@ import BookDrawer from "../components/BookDrawer.vue";
 import FolderTree from "../components/FolderTree.vue";
 import Pager from "../components/Pager.vue";
 import SuggestTree from "../components/SuggestTree.vue";
-import { api, ApiError, coverUrl, defaultCover, waitJob, type BookRow, type FolderNode } from "../api";
+import { api, ApiError, coverUrl, defaultCover, waitJob, type BookRow, type FolderNode, type Job } from "../api";
 import { scrollPageBottom, scrollPageTop } from "../scroll";
 
 const props = defineProps<{ unclassified?: boolean; organized?: boolean }>();
@@ -400,6 +425,67 @@ const listLoading = ref(false);
 const busy = ref(false);
 const blocked = computed(() => listLoading.value || busy.value);
 const renaming = ref(new Set<number>());
+type OpProgress = {
+  label: string;
+  primaryLabel: string;
+  done: number;
+  total: number;
+  updated: number;
+  written: number;
+  failed: number;
+};
+const opProgress = ref<OpProgress | null>(null);
+const opPercent = computed(() => {
+  const progress = opProgress.value;
+  if (!progress || !progress.total) return 0;
+  return Math.max(0, Math.min(100, Math.round((progress.done / progress.total) * 100)));
+});
+const RENAME_CONCURRENCY = 4;
+
+function setOpProgress(next: OpProgress | null) {
+  opProgress.value = next;
+}
+
+function bumpOpProgress(patch: Partial<Pick<OpProgress, "done" | "updated" | "written" | "failed">>) {
+  const current = opProgress.value;
+  if (!current) return;
+  opProgress.value = {
+    ...current,
+    done: current.done + (patch.done || 0),
+    updated: current.updated + (patch.updated || 0),
+    written: current.written + (patch.written || 0),
+    failed: current.failed + (patch.failed || 0),
+  };
+}
+
+async function waitJobProgress(jobId: number, label: string, primaryLabel: string, totalHint: number) {
+  setOpProgress({
+    label,
+    primaryLabel,
+    done: 0,
+    total: Math.max(1, totalHint),
+    updated: 0,
+    written: 0,
+    failed: 0,
+  });
+  while (true) {
+    const job = await api<Job>(`/api/jobs/${jobId}`);
+    const progress = job.progress || {};
+    const total = Math.max(1, Number(progress.total || totalHint) || 1);
+    const done = Math.min(total, Number(progress.done || 0) || 0);
+    opProgress.value = {
+      label,
+      primaryLabel,
+      done,
+      total,
+      updated: Number(progress.updated || 0) || 0,
+      written: Number(progress.written || 0) || 0,
+      failed: Number(progress.failed || 0) || 0,
+    };
+    if (["completed", "failed", "cancelled", "interrupted"].includes(job.status)) return job;
+    await new Promise((resolve) => setTimeout(resolve, 400));
+  }
+}
 function bookFormats(book: { formats?: string[]; primary_format?: string | null }) {
   const listed = (book.formats || []).map((item) => item.replace(/^\./, "").trim().toLowerCase()).filter(Boolean);
   if (listed.length) return listed;
@@ -609,6 +695,26 @@ function choose(node: FolderNode) {
   load(1);
 }
 
+function onFolderVisibility() {
+  loadDirFolders();
+  load(1, true);
+}
+
+async function toggleFolderVisibility(folder: FolderNode) {
+  const next = !Number(folder.books_hidden || 0);
+  const updated = await api<FolderNode>(`/api/folders/${folder.id}?store=${store.value}`, {
+    method: "PATCH",
+    body: JSON.stringify({ books_hidden: next }),
+  });
+  folder.books_hidden = updated.books_hidden ?? (next ? 1 : 0);
+  dirFolders.value = dirFolders.value.map((item) => (item.id === folder.id ? { ...item, books_hidden: folder.books_hidden } : item));
+  if (selectedFolder.value?.id === folder.id) {
+    selectedFolder.value = { ...selectedFolder.value, books_hidden: folder.books_hidden };
+  }
+  tree.value?.reload?.();
+  await load(1, true);
+}
+
 function chooseSuggest(name: string) {
   suggest.value = name;
   picked.value = new Set();
@@ -744,6 +850,7 @@ async function confirmReplace() {
     error.value = true;
     return;
   }
+  if (opProgress.value) return;
   const ids = [...picked.value];
   const replacement = replaceWith.value;
   const field = replaceField.value;
@@ -755,30 +862,34 @@ async function confirmReplace() {
       body: JSON.stringify({ book_ids: ids, finds, replace: replacement, field }),
     });
     message.value = `正在替换 ${ids.length} 本${label}`;
-    const done = await waitJob(job.id);
-    const progress = done.progress || {};
-    const updated = Number(progress.updated || 0);
-    const written = Number(progress.written || 0);
-    const failed = Number(progress.failed || 0);
-    if (done.status === "cancelled") {
-      message.value = done.message || "替换已取消";
-      error.value = false;
-      return;
+    try {
+      const done = await waitJobProgress(job.id, "批量替换", "已替换", ids.length);
+      const progress = done.progress || {};
+      const updated = Number(progress.updated || 0);
+      const written = Number(progress.written || 0);
+      const failed = Number(progress.failed || 0);
+      if (done.status === "cancelled") {
+        message.value = done.message || "替换已取消";
+        error.value = false;
+        return;
+      }
+      if (done.status === "failed" && !updated && !failed) {
+        message.value = done.message || "替换失败";
+        error.value = true;
+        return;
+      }
+      if (!updated && !failed) {
+        message.value = `选中的${label}里没有这段文字，未回写`;
+        error.value = false;
+        return;
+      }
+      message.value = failed
+        ? `已替换 ${updated} 本${label}，回写 ${written} 本，失败 ${failed} 本`
+        : `已替换 ${updated} 本${label}，并回写 ${written} 本`;
+      error.value = failed > 0 || done.status === "failed";
+    } finally {
+      setOpProgress(null);
     }
-    if (done.status === "failed" && !updated && !failed) {
-      message.value = done.message || "替换失败";
-      error.value = true;
-      return;
-    }
-    if (!updated && !failed) {
-      message.value = `选中的${label}里没有这段文字，未回写`;
-      error.value = false;
-      return;
-    }
-    message.value = failed
-      ? `已替换 ${updated} 本${label}，回写 ${written} 本，失败 ${failed} 本`
-      : `已替换 ${updated} 本${label}，并回写 ${written} 本`;
-    error.value = failed > 0 || done.status === "failed";
   });
   await load(page.value);
 }
@@ -858,31 +969,76 @@ function patchBookTitles(updates: { id: number; title: string }[]) {
 }
 
 async function renamePicked() {
-  if (!picked.value.size) return;
+  if (!picked.value.size || opProgress.value) return;
   if (!window.confirm(`检查选中的 ${picked.value.size} 本，把书名含《》的改掉，并回写电子书源数据（不改文件夹和文件名）？`)) return;
   const ids = [...picked.value];
+  const suggestions = new Map(
+    books.value
+      .filter((book) => ids.includes(book.id) && book.title_issue === "brackets" && book.title_suggestion)
+      .map((book) => [book.id, book.title_suggestion]),
+  );
+  const updates: { id: number; title: string }[] = [];
+  setOpProgress({
+    label: "批量重命名",
+    primaryLabel: "已改",
+    done: 0,
+    total: ids.length,
+    updated: 0,
+    written: 0,
+    failed: 0,
+  });
   markRenaming(ids, true);
+  message.value = `正在批量重命名 ${ids.length} 本…`;
+  error.value = false;
+  let cursor = 0;
+  async function worker() {
+    while (cursor < ids.length) {
+      const id = ids[cursor++];
+      try {
+        const result = await api<{ renamed: number; written: number; failed: { error: string }[] }>(`/api/books/rename-titles?store=${store.value}`, {
+          method: "POST",
+          body: JSON.stringify({ book_ids: [id] }),
+        });
+        const failed = result.failed?.length || 0;
+        bumpOpProgress({
+          done: 1,
+          updated: result.renamed || 0,
+          written: result.written || 0,
+          failed,
+        });
+        if (result.renamed) {
+          const title = suggestions.get(id);
+          if (title) updates.push({ id, title });
+        }
+      } catch {
+        bumpOpProgress({ done: 1, failed: 1 });
+      }
+    }
+  }
   try {
-    const result = await api<{ renamed: number; written: number; failed: { error: string }[] }>(`/api/books/rename-titles?store=${store.value}`, {
-      method: "POST",
-      body: JSON.stringify({ book_ids: ids }),
-    });
-    const failed = result.failed?.length || 0;
-    if (!result.renamed && !result.written && !failed) {
+    const workers = Array.from({ length: Math.min(RENAME_CONCURRENCY, ids.length) }, () => worker());
+    await Promise.all(workers);
+    const progress = opProgress.value;
+    const renamed = progress?.updated || 0;
+    const written = progress?.written || 0;
+    const failed = progress?.failed || 0;
+    if (!renamed && !written && !failed) {
       message.value = "选中的书里没有带《》的书名";
       error.value = true;
-      return;
+    } else {
+      message.value = failed
+        ? `已改 ${renamed} 本，回写 ${written} 本，失败 ${failed} 本`
+        : `已改 ${renamed} 本，并回写 ${written} 本`;
+      error.value = failed > 0;
+      if (updates.length) patchBookTitles(updates);
+      void load(page.value, true);
     }
-    message.value = failed
-      ? `已改 ${result.renamed} 本，回写 ${result.written} 本，失败 ${failed} 本`
-      : `已改 ${result.renamed} 本，并回写 ${result.written} 本`;
-    error.value = failed > 0;
-    void load(page.value, true);
   } catch (err) {
     message.value = err instanceof ApiError ? err.message : "重命名失败";
     error.value = true;
   } finally {
     markRenaming(ids, false);
+    setOpProgress(null);
   }
 }
 

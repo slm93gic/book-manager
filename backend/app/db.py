@@ -49,6 +49,7 @@ class Database:
               name TEXT NOT NULL,
               is_book INTEGER NOT NULL DEFAULT 0,
               is_classified INTEGER NOT NULL DEFAULT 0,
+              books_hidden INTEGER NOT NULL DEFAULT 0,
               missing INTEGER NOT NULL DEFAULT 0,
               scan_gen INTEGER NOT NULL DEFAULT 0
             );
@@ -176,6 +177,9 @@ class Database:
             self.conn.execute("ALTER TABLE books ADD COLUMN suggested_ready INTEGER NOT NULL DEFAULT 0")
             self.conn.execute("UPDATE books SET suggested_ready=1")
         self.conn.execute("CREATE INDEX IF NOT EXISTS idx_books_suggested ON books(suggested_category)")
+        folder_columns = {row[1] for row in self.conn.execute("PRAGMA table_info(folders)")}
+        if "books_hidden" not in folder_columns:
+            self.conn.execute("ALTER TABLE folders ADD COLUMN books_hidden INTEGER NOT NULL DEFAULT 0")
         tokenizer = "unicode61"
         try:
             self.conn.execute("CREATE VIRTUAL TABLE IF NOT EXISTS _fts_probe USING fts5(x, tokenize='trigram')")

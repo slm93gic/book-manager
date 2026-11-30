@@ -12,20 +12,30 @@
     >
       <strong>{{ root.name || (store === "shelf" ? "books" : "书库") }}</strong>
     </div>
-    <TreeNodes :nodes="nodes" :selected-id="selectedId" :over-id="overId" @select="$emit('select', $event)" @hover="overId = $event" @drop="drop" />
+    <TreeNodes
+      :nodes="nodes"
+      :selected-id="selectedId"
+      :over-id="overId"
+      :show-visibility="showVisibility"
+      @select="$emit('select', $event)"
+      @hover="overId = $event"
+      @drop="drop"
+      @visibility="onVisibility"
+    />
     <p v-if="!root" class="muted">{{ store === "shelf" ? "books 下还没有分类。" : "扫描之后这里会显示分类目录。" }}</p>
   </div>
 </template>
 
 <script setup lang="ts">
-import { defineComponent, h, onMounted, ref } from "vue";
+import { computed, defineComponent, h, onMounted, ref } from "vue";
 import { api, type FolderNode } from "../api";
 
 const props = defineProps<{ selectedId: number | null; store?: string }>();
-const emit = defineEmits<{ select: [FolderNode]; dropBooks: [FolderNode] }>();
+const emit = defineEmits<{ select: [FolderNode]; dropBooks: [FolderNode]; visibility: [] }>();
 const root = ref<FolderNode | null>(null);
 const nodes = ref<Array<FolderNode & { children?: FolderNode[]; open?: boolean }>>([]);
 const overId = ref<number | null>(null);
+const showVisibility = computed(() => (props.store || "library") === "shelf");
 
 async function load() {
   try {
@@ -45,6 +55,13 @@ function drop(node: FolderNode) {
   emit("dropBooks", node);
 }
 
+function onVisibility(node: FolderNode) {
+  nodes.value = nodes.value.map((item) =>
+    item.id === node.id ? { ...item, books_hidden: node.books_hidden } : item,
+  );
+  emit("visibility");
+}
+
 onMounted(load);
 defineExpose({ reload: load });
 const folderStore = props.store || "library";
@@ -55,10 +72,12 @@ const TreeNodes = defineComponent({
     nodes: { type: Array, required: true },
     selectedId: { type: Number, default: null },
     overId: { type: Number, default: null },
+    showVisibility: { type: Boolean, default: false },
   },
-  emits: ["select", "hover", "drop"],
+  emits: ["select", "hover", "drop", "visibility"],
   setup(props, { emit: nodeEmit }) {
     const opened = ref<Record<number, FolderNode[]>>({});
+    const eyeTick = ref(0);
     async function toggle(node: FolderNode) {
       if (opened.value[node.id]) {
         delete opened.value[node.id];
@@ -68,15 +87,39 @@ const TreeNodes = defineComponent({
       const data = await api<{ items: FolderNode[] }>(`/api/folders?parent_id=${node.id}&store=${folderStore}`);
       opened.value = { ...opened.value, [node.id]: data.items };
     }
-    return () =>
-      h(
+    async function toggleVisibility(node: FolderNode, event: Event) {
+      event.stopPropagation();
+      const next = !Number(node.books_hidden || 0);
+      const updated = await api<FolderNode>(`/api/folders/${node.id}?store=${folderStore}`, {
+        method: "PATCH",
+        body: JSON.stringify({ books_hidden: next }),
+      });
+      const hidden = updated.books_hidden ?? (next ? 1 : 0);
+      node.books_hidden = hidden;
+      const patch = (list: FolderNode[]) => list.map((item) => (item.id === node.id ? { ...item, books_hidden: hidden } : item));
+      opened.value = Object.fromEntries(
+        Object.entries(opened.value).map(([key, list]) => [Number(key), patch(list as FolderNode[])]),
+      );
+      eyeTick.value += 1;
+      nodeEmit("visibility", { ...node, books_hidden: hidden });
+    }
+    return () => {
+      eyeTick.value;
+      return h(
         "div",
         props.nodes.map((node) =>
           h("div", { key: (node as FolderNode).id }, [
             h(
               "div",
               {
-                class: ["tree-item", { active: props.selectedId === (node as FolderNode).id, over: props.overId === (node as FolderNode).id }],
+                class: [
+                  "tree-item",
+                  {
+                    active: props.selectedId === (node as FolderNode).id,
+                    over: props.overId === (node as FolderNode).id,
+                    dimmed: !!Number((node as FolderNode).books_hidden || 0),
+                  },
+                ],
                 onClick: () => nodeEmit("select", node),
                 onDragover: (event: DragEvent) => {
                   event.preventDefault();
@@ -88,8 +131,32 @@ const TreeNodes = defineComponent({
                 },
               },
               [
-                h("button", { class: "tree-toggle", type: "button", title: opened.value[(node as FolderNode).id] ? "收起" : "展开", onClick: (event: Event) => { event.stopPropagation(); toggle(node as FolderNode); } }, opened.value[(node as FolderNode).id] ? "📂" : "📁"),
-                h("span", (node as FolderNode).name),
+                h(
+                  "button",
+                  {
+                    class: "tree-toggle",
+                    type: "button",
+                    title: opened.value[(node as FolderNode).id] ? "收起" : "展开",
+                    onClick: (event: Event) => {
+                      event.stopPropagation();
+                      toggle(node as FolderNode);
+                    },
+                  },
+                  opened.value[(node as FolderNode).id] ? "📂" : "📁",
+                ),
+                h("span", { class: "tree-name" }, (node as FolderNode).name),
+                props.showVisibility
+                  ? h(
+                      "button",
+                      {
+                        class: ["tree-eye", { off: !!Number((node as FolderNode).books_hidden || 0) }],
+                        type: "button",
+                        title: Number((node as FolderNode).books_hidden || 0) ? "显示该目录图书" : "隐藏该目录图书",
+                        onClick: (event: Event) => toggleVisibility(node as FolderNode, event),
+                      },
+                      Number((node as FolderNode).books_hidden || 0) ? "🙈" : "👁",
+                    )
+                  : null,
               ],
             ),
             opened.value[(node as FolderNode).id]
@@ -97,14 +164,17 @@ const TreeNodes = defineComponent({
                   nodes: opened.value[(node as FolderNode).id],
                   selectedId: props.selectedId,
                   overId: props.overId,
+                  showVisibility: props.showVisibility,
                   onSelect: (child: FolderNode) => nodeEmit("select", child),
                   onHover: (id: number) => nodeEmit("hover", id),
                   onDrop: (child: FolderNode) => nodeEmit("drop", child),
+                  onVisibility: (child: FolderNode) => nodeEmit("visibility", child),
                 })
               : null,
           ]),
         ),
       );
+    };
   },
 });
 </script>

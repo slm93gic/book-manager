@@ -10,7 +10,7 @@ import httpx
 
 from .catalog import get_book
 from .db import Database
-from .paths import FORMAT_RANK, leaf_name
+from .paths import leaf_name
 
 _DEFAULT_BASE = "https://api.openai.com/v1"
 _DEFAULT_MODEL = "gpt-4o-mini"
@@ -89,21 +89,7 @@ def _current_filename(book: dict) -> str:
     return leaf_name(target.get("relative_path") or "")
 
 
-def _stem(name: str) -> str:
-    text = (name or "").strip()
-    if not text:
-        return ""
-    lower = text.lower()
-    for ext in FORMAT_RANK:
-        if lower.endswith(ext):
-            return text[: -len(ext)]
-    if "." in text:
-        return text.rsplit(".", 1)[0]
-    return text
-
-
 def build_suggestion_prompt(book: dict) -> list[dict[str, str]]:
-    filename = _current_filename(book)
     payload = {
         "title": book.get("title") or "",
         "authors": book.get("authors") or [],
@@ -114,7 +100,7 @@ def build_suggestion_prompt(book: dict) -> list[dict[str, str]]:
         "isbn": book.get("isbn") or "",
         "description": (book.get("description") or "")[:1200],
         "relative_path": book.get("relative_path") or "",
-        "filename": filename,
+        "filename": _current_filename(book),
         "primary_format": book.get("primary_format") or "",
         "metadata_source": book.get("metadata_source") or "",
     }
@@ -122,11 +108,11 @@ def build_suggestion_prompt(book: dict) -> list[dict[str, str]]:
         "你是中文电子书编目助手。根据给定书目与文件路径，补全或修正元数据。"
         "优先输出规范中文书名；若当前是拼音/乱码，尽量还原为汉字。"
         "不要编造无法从信息合理推断的 ISBN。"
-        "filename 只给不含扩展名的新文件名，适合 Windows，不要含路径分隔符。"
+        "不要建议或输出文件名；磁盘文件名不会修改。"
         "只返回 JSON，字段：title, authors(数组), tags(数组), series, series_index, "
-        "publisher, isbn, description, filename。"
+        "publisher, isbn, description。"
     )
-    user = "请补全这本书的元数据与文件名：\n" + json.dumps(payload, ensure_ascii=False, indent=2)
+    user = "请补全这本书的元数据：\n" + json.dumps(payload, ensure_ascii=False, indent=2)
     return [
         {"role": "system", "content": system},
         {"role": "user", "content": user},
@@ -140,13 +126,6 @@ def normalize_suggestion(data: dict, book: dict) -> dict:
     tags = data.get("tags") or []
     if isinstance(tags, str):
         tags = [part.strip() for part in re.split(r"[、,，;/]", tags) if part.strip()]
-    filename = str(data.get("filename") or "").strip()
-    filename = filename.replace("\\", "/").split("/")[-1]
-    for ext in list(FORMAT_RANK) + [".txt", ".opf"]:
-        if filename.lower().endswith(ext):
-            filename = filename[: -len(ext)]
-            break
-    current = _stem(_current_filename(book))
     return {
         "title": str(data.get("title") or book.get("title") or "").strip(),
         "authors": [str(item).strip() for item in authors if str(item).strip()],
@@ -156,8 +135,6 @@ def normalize_suggestion(data: dict, book: dict) -> dict:
         "publisher": str(data.get("publisher") or "").strip(),
         "isbn": str(data.get("isbn") or "").strip(),
         "description": str(data.get("description") or "").strip(),
-        "filename": filename or current,
-        "current_filename": current,
     }
 
 
