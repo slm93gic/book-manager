@@ -1,11 +1,11 @@
 <template>
   <div class="tree panel suggest-tree">
-    <div class="panel-head"><h2>推荐分类</h2></div>
+    <div class="panel-head"><h2>{{ heading }}</h2></div>
     <div class="tree-item" :class="{ active: !selected }" @click="emit('select', '')">
       <strong>全部</strong>
     </div>
-    <SuggestNodes :nodes="tree" :selected="selected" :opened="opened" @select="emit('select', $event)" @toggle="toggle" />
-    <p v-if="!items.length" class="muted">还没有推荐分类。</p>
+    <SuggestNodes :nodes="tree" :selected="selected" :opened="opened" :flat="flat" @select="emit('select', $event)" @toggle="toggle" />
+    <p v-if="!items.length" class="muted">{{ emptyText }}</p>
   </div>
 </template>
 
@@ -15,16 +15,19 @@ import { computed, defineComponent, h, ref, watch } from "vue";
 type SuggestItem = { name: string; count: number };
 type SuggestNode = SuggestItem & { children: SuggestNode[] };
 
-const props = defineProps<{ items: SuggestItem[]; selected: string }>();
+const props = withDefaults(
+  defineProps<{ items: SuggestItem[]; selected: string; flat?: boolean; heading?: string; emptyText?: string }>(),
+  { flat: false, heading: "推荐分类", emptyText: "还没有推荐分类。" },
+);
 const emit = defineEmits<{ select: [string] }>();
 const opened = ref<Record<string, boolean>>({});
 
-const tree = computed(() => buildSuggestTree(props.items));
+const tree = computed(() => (props.flat ? buildFlatTree(props.items) : buildSuggestTree(props.items)));
 
 watch(
   () => props.selected,
   (name) => {
-    if (!name) return;
+    if (!name || props.flat) return;
     const path = findPath(tree.value, name);
     if (!path) return;
     const next = { ...opened.value };
@@ -39,12 +42,18 @@ function toggle(name: string) {
   opened.value = { ...opened.value, [name]: !opened.value[name] };
 }
 
+function displayName(name: string) {
+  if (name === "#") return "其他";
+  return name;
+}
+
 const SuggestNodes = defineComponent({
   name: "SuggestNodes",
   props: {
     nodes: { type: Array, required: true },
     selected: { type: String, default: "" },
     opened: { type: Object, required: true },
+    flat: { type: Boolean, default: false },
   },
   emits: ["select", "toggle"],
   setup(nodeProps, { emit: nodeEmit }) {
@@ -57,35 +66,38 @@ const SuggestNodes = defineComponent({
               "div",
               {
                 class: ["tree-item", { active: nodeProps.selected === node.name }],
-                title: `${node.name}（${node.count}）`,
+                title: `${displayName(node.name)}（${node.count}）`,
                 onClick: () => nodeEmit("select", node.name),
               },
               [
-                node.children.length
-                  ? h(
-                      "button",
-                      {
-                        class: "tree-toggle",
-                        type: "button",
-                        title: nodeProps.opened[node.name] ? "收起" : "展开",
-                        onClick: (event: Event) => {
-                          event.stopPropagation();
-                          nodeEmit("toggle", node.name);
+                nodeProps.flat
+                  ? h("span", { class: "tree-toggle tree-leaf" }, "📁")
+                  : node.children.length
+                    ? h(
+                        "button",
+                        {
+                          class: "tree-toggle",
+                          type: "button",
+                          title: nodeProps.opened[node.name] ? "收起" : "展开",
+                          onClick: (event: Event) => {
+                            event.stopPropagation();
+                            nodeEmit("toggle", node.name);
+                          },
                         },
-                      },
-                      nodeProps.opened[node.name] ? "📂" : "📁",
-                    )
-                  : h("span", { class: "tree-toggle tree-leaf" }, "📁"),
-                h("span", { class: "suggest-name" }, node.name),
+                        nodeProps.opened[node.name] ? "📂" : "📁",
+                      )
+                    : h("span", { class: "tree-toggle tree-leaf" }, "📁"),
+                h("span", { class: "suggest-name" }, displayName(node.name)),
                 h("span", { class: "suggest-count" }, String(node.count)),
               ],
             ),
-            node.children.length && nodeProps.opened[node.name]
+            !nodeProps.flat && node.children.length && nodeProps.opened[node.name]
               ? h("div", { class: "tree-children" }, [
                   h(SuggestNodes, {
                     nodes: node.children,
                     selected: nodeProps.selected,
                     opened: nodeProps.opened,
+                    flat: false,
                     onSelect: (name: string) => nodeEmit("select", name),
                     onToggle: (name: string) => nodeEmit("toggle", name),
                   }),
@@ -100,6 +112,17 @@ const SuggestNodes = defineComponent({
 function codeOf(name: string) {
   const matched = name.match(/^[A-Za-z][A-Za-z0-9.]*/);
   return matched ? matched[0] : "";
+}
+
+function buildFlatTree(items: SuggestItem[]): SuggestNode[] {
+  const rank = (name: string) => {
+    if (name === "0-9") return 1;
+    if (name === "#") return 2;
+    return 0;
+  };
+  return [...items]
+    .sort((a, b) => rank(a.name) - rank(b.name) || a.name.localeCompare(b.name, "en"))
+    .map((item) => ({ ...item, children: [] }));
 }
 
 function buildSuggestTree(items: SuggestItem[]): SuggestNode[] {

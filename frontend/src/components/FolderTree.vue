@@ -1,6 +1,16 @@
 <template>
   <div class="tree panel">
-    <div class="panel-head"><h2>目录</h2></div>
+    <div class="panel-head">
+      <h2>目录</h2>
+      <button
+        v-if="showVisibility"
+        type="button"
+        class="tree-eye tree-bulk-eye"
+        :class="{ off: allHidden }"
+        :title="allHidden ? '一键显示全部目录图书' : '一键隐藏全部目录图书'"
+        @click="toggleAllVisibility"
+      >{{ allHidden ? "🙈" : "👁" }}</button>
+    </div>
     <div
       class="tree-item"
       :class="{ active: selectedId === root?.id, over: overId === root?.id }"
@@ -36,11 +46,15 @@ const root = ref<FolderNode | null>(null);
 const nodes = ref<Array<FolderNode & { children?: FolderNode[]; open?: boolean }>>([]);
 const overId = ref<number | null>(null);
 const showVisibility = computed(() => (props.store || "library") === "shelf");
+const folderStore = computed(() => props.store || "library");
+const allHidden = computed(
+  () => nodes.value.length > 0 && nodes.value.every((item) => !!Number(item.books_hidden || 0)),
+);
 
 async function load() {
   try {
     const data = await api<{ items: FolderNode[]; root: FolderNode | null }>(
-      `/api/folders?store=${props.store || "library"}`,
+      `/api/folders?store=${folderStore.value}`,
     );
     root.value = data.root;
     nodes.value = data.items;
@@ -62,9 +76,23 @@ function onVisibility(node: FolderNode) {
   emit("visibility");
 }
 
+async function setAllVisibility(hidden: boolean) {
+  await api(`/api/folders/visibility?store=${folderStore.value}`, {
+    method: "POST",
+    body: JSON.stringify({ books_hidden: hidden }),
+  });
+  const value = hidden ? 1 : 0;
+  nodes.value = nodes.value.map((item) => ({ ...item, books_hidden: value }));
+  emit("visibility");
+  await load();
+}
+
+async function toggleAllVisibility() {
+  await setAllVisibility(!allHidden.value);
+}
+
 onMounted(load);
-defineExpose({ reload: load });
-const folderStore = props.store || "library";
+defineExpose({ reload: load, setAllVisibility, toggleAllVisibility, allHidden });
 
 const TreeNodes = defineComponent({
   name: "TreeNodes",
@@ -84,13 +112,13 @@ const TreeNodes = defineComponent({
         opened.value = { ...opened.value };
         return;
       }
-      const data = await api<{ items: FolderNode[] }>(`/api/folders?parent_id=${node.id}&store=${folderStore}`);
+      const data = await api<{ items: FolderNode[] }>(`/api/folders?parent_id=${node.id}&store=${folderStore.value}`);
       opened.value = { ...opened.value, [node.id]: data.items };
     }
     async function toggleVisibility(node: FolderNode, event: Event) {
       event.stopPropagation();
       const next = !Number(node.books_hidden || 0);
-      const updated = await api<FolderNode>(`/api/folders/${node.id}?store=${folderStore}`, {
+      const updated = await api<FolderNode>(`/api/folders/${node.id}?store=${folderStore.value}`, {
         method: "PATCH",
         body: JSON.stringify({ books_hidden: next }),
       });

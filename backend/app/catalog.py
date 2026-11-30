@@ -791,6 +791,21 @@ def create_folder(db: Database, parent_id: int | None, name: str) -> dict:
     return {"id": folder_id, "relative_path": relative, "name": name, "is_classified": 1}
 
 
+def set_folders_books_hidden(db: Database, hidden: bool) -> dict:
+    value = 1 if hidden else 0
+    with db.transaction() as conn:
+        cur = conn.execute(
+            """
+            UPDATE folders
+            SET books_hidden=?
+            WHERE missing=0 AND is_book=0 AND ifnull(relative_path, '')!=''
+            """,
+            (value,),
+        )
+        updated = int(cur.rowcount or 0)
+    return {"updated": updated, "books_hidden": value}
+
+
 def update_folder(db: Database, folder_id: int, payload: dict) -> dict:
     root = db.setting("library_root")
     ensure_connected(db)
@@ -1381,6 +1396,65 @@ def _like_term(term: str) -> tuple[str, list]:
     return clause, [pattern] * len(_SEARCH_COLUMNS)
 
 
+_TITLE_STRIP_CHARS = "《「『【（(\"[“‘〈》」』】）)]\"'”’ \t"
+
+
+def title_initial(title: str | None) -> str:
+    text = str(title or "").strip().lstrip(_TITLE_STRIP_CHARS).strip()
+    if not text:
+        return "#"
+    ch = text[0]
+    if ch.isascii() and ch.isalpha():
+        return ch.upper()
+    if ch.isdigit():
+        return "0-9"
+    if "\u4e00" <= ch <= "\u9fff":
+        try:
+            from pypinyin import Style, lazy_pinyin
+
+            letters = lazy_pinyin(ch, style=Style.FIRST_LETTER, errors="ignore")
+            if letters and letters[0] and letters[0][0].isalpha():
+                return letters[0][0].upper()
+        except Exception:
+            pass
+    return "#"
+
+
+def _normalize_title_initial_key(key: str | None) -> str:
+    token = str(key or "").strip().upper()
+    if token == "其他":
+        return "#"
+    return token
+
+
+def _restrict_title_initial(conn, where: str, params: list, key: str | None) -> tuple[str, list]:
+    token = _normalize_title_initial_key(key)
+    if not token:
+        return where, params
+    rows = conn.execute(f"SELECT b.id, b.title {_from_sql()} WHERE {where}", params).fetchall()
+    ids = [int(row["id"]) for row in rows if title_initial(row["title"]) == token]
+    if not ids:
+        return "1=0", []
+    marks = ",".join("?" for _ in ids)
+    return f"({where}) AND b.id IN ({marks})", [*params, *ids]
+
+
+def _title_initial_suggestions(conn, where: str, params: list) -> list[dict]:
+    from collections import Counter
+
+    rows = conn.execute(f"SELECT b.title {_from_sql()} WHERE {where}", params).fetchall()
+    counts = Counter(title_initial(row["title"]) for row in rows)
+
+    def sort_key(name: str) -> tuple:
+        if name == "0-9":
+            return (1, name)
+        if name == "#":
+            return (2, name)
+        return (0, name)
+
+    return [{"name": name, "count": counts[name]} for name in sorted(counts, key=sort_key)]
+
+
 def _filters(conn, args: dict, config: dict) -> tuple[str, list]:
     clauses = ["b.missing=0"]
     params: list = []
@@ -1487,12 +1561,17 @@ def list_books(db: Database, args: dict) -> dict:
     page_size = min(1000, max(1, int(args.get("page_size") or 40)))
     sort = SORTS.get(args.get("sort") or "name", SORTS["name"])
     order = "DESC" if str(args.get("order") or "").lower() == "desc" else "ASC"
+    use_title_index = bool(args.get("unclassified") or args.get("title_index"))
     with db.transaction() as conn:
         if args.get("folder_id") and args.get("recursive"):
             folder = conn.execute("SELECT relative_path FROM folders WHERE id=?", (args["folder_id"],)).fetchone()
             args = dict(args)
             args["_folder_path"] = folder["relative_path"] if folder else ""
-        where, params = _filters(conn, args, config)
+        filter_args = dict(args)
+        title_key = filter_args.pop("title_initial", None)
+        where, params = _filters(conn, filter_args, config)
+        if title_key:
+            where, params = _restrict_title_initial(conn, where, params, title_key)
         total = conn.execute(f"SELECT COUNT(*) AS n {_from_sql()} WHERE {where}", params).fetchone()["n"]
         limit_sql = "" if unpaged else "LIMIT ? OFFSET ?"
         limit_params = () if unpaged else (page_size, (page - 1) * page_size)
@@ -1512,20 +1591,25 @@ def list_books(db: Database, args: dict) -> dict:
         if unpaged:
             page = 1
             page_size = total
+        if use_title_index:
+            facet_where, facet_params = _filters(conn, filter_args, config)
+            suggestions = _title_initial_suggestions(conn, facet_where, facet_params)
+        else:
+            suggestion_rows = conn.execute(
+                """
+                SELECT suggested_category AS name, COUNT(*) AS n
+                FROM books
+                WHERE missing=0 AND ifnull(suggested_category, '')!=''
+                GROUP BY suggested_category
+                ORDER BY n DESC, suggested_category
+                """
+            ).fetchall()
+            suggestions = [{"name": row["name"], "count": row["n"]} for row in suggestion_rows]
     items = []
     inbox = config["inbox"]
     book_ids = [int(row["id"]) for row in rows]
     with db.transaction() as conn:
         formats_map = _formats_for_books(conn, book_ids)
-        suggestion_rows = conn.execute(
-            """
-            SELECT suggested_category AS name, COUNT(*) AS n
-            FROM books
-            WHERE missing=0 AND ifnull(suggested_category, '')!=''
-            GROUP BY suggested_category
-            ORDER BY n DESC, suggested_category
-            """
-        ).fetchall()
     for row in rows:
         item = dict(row)
         unclassified = bool(item.pop("parent_open"))
@@ -1541,7 +1625,6 @@ def list_books(db: Database, args: dict) -> dict:
         item["title_issue"] = fix["issue"]
         item["title_suggestion"] = fix["title"] if fix["issue"] else ""
         items.append(item)
-    suggestions = [{"name": row["name"], "count": row["n"]} for row in suggestion_rows]
     return {"items": items, "total": total, "page": page, "page_size": page_size, "suggestions": suggestions}
 
 
@@ -1553,7 +1636,11 @@ def list_book_ids(db: Database, args: dict) -> dict:
             folder = conn.execute("SELECT relative_path FROM folders WHERE id=?", (args["folder_id"],)).fetchone()
             args = dict(args)
             args["_folder_path"] = folder["relative_path"] if folder else ""
-        where, params = _filters(conn, args, config)
+        filter_args = dict(args)
+        title_key = filter_args.pop("title_initial", None)
+        where, params = _filters(conn, filter_args, config)
+        if title_key:
+            where, params = _restrict_title_initial(conn, where, params, title_key)
         rows = conn.execute(f"SELECT b.id {_from_sql()} WHERE {where} ORDER BY b.id", params).fetchall()
     ids = [int(row["id"]) for row in rows]
     return {"ids": ids, "total": len(ids)}

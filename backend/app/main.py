@@ -38,6 +38,7 @@ from .catalog import (
     prepare_replace,
     update_book,
     update_folder,
+    set_folders_books_hidden,
     write_back_tags,
 )
 from .ai import suggest_book_metadata, verify_ai_config
@@ -225,6 +226,10 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
         except OSError as exc:
             raise HTTPException(400, f"无法新建文件夹：{exc}") from exc
 
+    @app.post("/api/folders/visibility")
+    def folders_visibility(body: FolderVisibilityBody, request: Request):
+        return set_folders_books_hidden(active_db(request), body.books_hidden)
+
     @app.patch("/api/folders/{folder_id}")
     def patch_folder(folder_id: int, body: FolderPatch, request: Request):
         try:
@@ -254,6 +259,7 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
         args["recursive"] = args.get("recursive") in {"1", "true", "True"}
         args["unclassified"] = args.get("unclassified") in {"1", "true", "True"}
         args["classified"] = args.get("classified") in {"1", "true", "True"}
+        args["title_index"] = args.get("title_index") in {"1", "true", "True"}
         return list_books(active_db(request), args)
 
     @app.get("/api/books/ids")
@@ -264,6 +270,7 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
         args["recursive"] = args.get("recursive") in {"1", "true", "True"}
         args["unclassified"] = args.get("unclassified") in {"1", "true", "True"}
         args["classified"] = args.get("classified") in {"1", "true", "True"}
+        args["title_index"] = args.get("title_index") in {"1", "true", "True"}
         return list_book_ids(active_db(request), args)
 
     @app.get("/api/books/facets")
@@ -661,6 +668,10 @@ class FolderPatch(BaseModel):
     is_classified: bool | None = None
     cascade: bool | None = None
     books_hidden: bool | None = None
+
+
+class FolderVisibilityBody(BaseModel):
+    books_hidden: bool
 
 
 class BookPatch(BaseModel):

@@ -38,6 +38,14 @@
         <button class="ghost" :disabled="blocked || !picked.size || !!opProgress" @click="askReplace">批量替换</button>
         <button class="ghost" :disabled="!picked.size || !!opProgress" @click="renamePicked">批量重命名</button>
         <button class="danger" :disabled="blocked || !picked.size" @click="removeBooks">删除所选</button>
+        <button
+          v-if="organized"
+          type="button"
+          class="ghost tree-bulk-eye"
+          :class="{ off: allFoldersHidden }"
+          :title="allFoldersHidden ? '一键显示全部目录图书' : '一键隐藏全部目录图书'"
+          @click="toggleAllFolderVisibility"
+        >{{ allFoldersHidden ? "🙈" : "👁" }}</button>
         <span class="muted picked-count">已选 {{ picked.size }} / {{ total }} 本</span>
         <details ref="moreBox" class="more">
           <summary class="ghost" :aria-disabled="blocked">更多</summary>
@@ -69,7 +77,15 @@
     </div>
     <p v-if="busy" class="page-loading-bar"><span class="btn-spinner dark" aria-hidden="true"></span>操作进行中…</p>
     <div class="split" :class="{ solo: !unclassified && !organized }">
-      <SuggestTree v-if="unclassified" :items="suggestions" :selected="suggest" @select="chooseSuggest" />
+      <SuggestTree
+        v-if="unclassified"
+        flat
+        heading="目录"
+        empty-text="还没有可分组的图书。"
+        :items="suggestions"
+        :selected="suggest"
+        @select="chooseSuggest"
+      />
       <FolderTree v-else :key="route.path" ref="tree" :store="store" :selected-id="selectedFolder?.id ?? null" @select="choose" @drop-books="onDrop" @visibility="onFolderVisibility" />
       <div class="panel list" :aria-busy="listLoading || busy">
         <div v-if="listLoading" class="list-loading">
@@ -84,7 +100,7 @@
           <template v-if="dirOpen">
             <div class="dir-back" @click="dirOpen = false"></div>
             <div class="dir-panel">
-              <input ref="dirSearch" v-model="dirQuery" :placeholder="unclassified ? '搜索推荐分类' : '搜索目录'" />
+              <input ref="dirSearch" v-model="dirQuery" :placeholder="unclassified ? '搜索首字母目录' : '搜索目录'" />
               <div class="dir-options">
                 <button type="button" :class="{ on: dirIsAll }" @click="pickDirAll">{{ unclassified ? "全部" : dirRootName }}</button>
                 <div v-for="item in filteredDirs" :key="item.key" class="dir-option-row" :class="{ on: item.on, dimmed: !!item.folder?.books_hidden }">
@@ -98,7 +114,7 @@
                     @click.stop="toggleFolderVisibility(item.folder)"
                   >{{ item.folder.books_hidden ? "🙈" : "👁" }}</button>
                 </div>
-                <p v-if="!filteredDirs.length" class="muted">没有匹配的{{ unclassified ? "推荐分类" : "目录" }}</p>
+                <p v-if="!filteredDirs.length" class="muted">没有匹配的{{ unclassified ? "首字母目录" : "目录" }}</p>
               </div>
             </div>
           </template>
@@ -391,7 +407,7 @@ const unclassified = ref(!!props.unclassified || route.path === "/unclassified")
 const organized = ref(!!props.organized || route.path === "/classified");
 const pageTitle = computed(() => (organized.value ? "已整理" : unclassified.value ? "未分类" : "书库"));
 const searchPlaceholder = computed(() =>
-  unclassified.value ? "搜索书名、作者、标签、路径、推荐分类" : "搜索书名、作者、标签、路径",
+  unclassified.value ? "搜索书名、作者、标签、路径" : "搜索书名、作者、标签、路径",
 );
 const store = computed(() => (organized.value ? "shelf" : "library"));
 const scanLabel = computed(() => (organized.value ? "扫描已整理" : "扫描未分类"));
@@ -518,7 +534,12 @@ function runMore(action: () => void) {
   if (moreBox.value) moreBox.value.open = false;
   action();
 }
-const tree = ref<{ reload: () => Promise<void> } | null>(null);
+const tree = ref<{
+  reload: () => Promise<void>;
+  setAllVisibility?: (hidden: boolean) => Promise<void>;
+  toggleAllVisibility?: () => Promise<void>;
+} | null>(null);
+const allFoldersHidden = ref(false);
 const replaceFind = ref("");
 const replaceWith = ref("");
 const replaceField = ref<"title" | "author">("title");
@@ -631,7 +652,7 @@ const moveIds = ref<number[]>([]);
 const tagMode = ref("add");
 const tagInput = ref("");
 
-watch(() => route.path, () => {
+watch(() => route.path, async () => {
   unclassified.value = route.path === "/unclassified";
   organized.value = route.path === "/classified";
   selectedFolder.value = null;
@@ -641,6 +662,8 @@ watch(() => route.path, () => {
   categoryPanel.value = false;
   dirOpen.value = false;
   dirQuery.value = "";
+  if (organized.value) await loadDirFolders();
+  else allFoldersHidden.value = false;
   load(1);
 });
 
@@ -660,7 +683,11 @@ function queryParams(nextPage?: number) {
     order: order.value,
     q: q.value,
   });
-  if (unclassified.value && suggest.value) params.set("suggest", suggest.value);
+  if (unclassified.value) {
+    params.set("unclassified", "1");
+    params.set("title_index", "1");
+    if (suggest.value) params.set("title_initial", suggest.value);
+  }
   if (nextPage) {
     params.set("page", String(nextPage));
     params.set("page_size", String(pageSize));
@@ -669,6 +696,11 @@ function queryParams(nextPage?: number) {
   if (selectedFolder.value) params.set("folder_id", String(selectedFolder.value.id));
   if (recursive.value) params.set("recursive", "1");
   return params;
+}
+
+function initialLabel(name: string) {
+  if (name === "#") return "其他";
+  return name;
 }
 
 function changeSort() {
@@ -695,9 +727,36 @@ function choose(node: FolderNode) {
   load(1);
 }
 
-function onFolderVisibility() {
-  loadDirFolders();
+function syncAllFoldersHidden(folders: FolderNode[] = dirFolders.value) {
+  allFoldersHidden.value = folders.length > 0 && folders.every((item) => !!Number(item.books_hidden || 0));
+}
+
+async function onFolderVisibility() {
+  await loadDirFolders();
+  syncAllFoldersHidden();
   load(1, true);
+}
+
+async function setAllFolderVisibility(hidden: boolean) {
+  dirOpen.value = false;
+  await api(`/api/folders/visibility?store=${store.value}`, {
+    method: "POST",
+    body: JSON.stringify({ books_hidden: hidden }),
+  });
+  const value = hidden ? 1 : 0;
+  dirFolders.value = dirFolders.value.map((item) => ({ ...item, books_hidden: value }));
+  if (selectedFolder.value && selectedFolder.value.relative_path) {
+    selectedFolder.value = { ...selectedFolder.value, books_hidden: value };
+  }
+  allFoldersHidden.value = hidden;
+  await tree.value?.reload?.();
+  await load(1, true);
+}
+
+async function toggleAllFolderVisibility() {
+  if (!dirFolders.value.length) await loadDirFolders();
+  const hidden = !(dirFolders.value.length > 0 && dirFolders.value.every((item) => !!Number(item.books_hidden || 0)));
+  await setAllFolderVisibility(hidden);
 }
 
 async function toggleFolderVisibility(folder: FolderNode) {
@@ -724,7 +783,7 @@ function chooseSuggest(name: string) {
 const dirRootName = computed(() => dirRoot.value?.name || (organized.value ? "books" : "全部"));
 const dirIsAll = computed(() => (unclassified.value ? !suggest.value : !selectedFolder.value || selectedFolder.value.id === dirRoot.value?.id));
 const dirLabel = computed(() => {
-  if (unclassified.value) return suggest.value || "全部推荐分类";
+  if (unclassified.value) return suggest.value ? initialLabel(suggest.value) : "全部目录";
   if (!selectedFolder.value) return "全部目录";
   return selectedFolder.value.name;
 });
@@ -732,8 +791,16 @@ const filteredDirs = computed(() => {
   const query = dirQuery.value.trim().toLowerCase();
   if (unclassified.value) {
     return suggestions.value
-      .filter((item) => !query || item.name.toLowerCase().includes(query))
-      .map((item) => ({ key: item.name, label: `${item.name}（${item.count}）`, on: suggest.value === item.name, suggest: item.name }));
+      .filter((item) => {
+        const label = initialLabel(item.name).toLowerCase();
+        return !query || label.includes(query) || item.name.toLowerCase().includes(query);
+      })
+      .map((item) => ({
+        key: item.name,
+        label: `${initialLabel(item.name)}（${item.count}）`,
+        on: suggest.value === item.name,
+        suggest: item.name,
+      }));
   }
   return dirFolders.value
     .filter((folder) => !query || folder.name.toLowerCase().includes(query) || folder.relative_path.toLowerCase().includes(query))
@@ -745,6 +812,7 @@ async function loadDirFolders() {
   const data = await api<{ items: FolderNode[]; root: FolderNode | null }>(`/api/folders?store=${store.value}`);
   dirFolders.value = data.items;
   dirRoot.value = data.root;
+  syncAllFoldersHidden(data.items);
 }
 
 async function toggleDir() {
@@ -1293,7 +1361,6 @@ function folderForSuggestion(suggestion: string, folders: FolderNode[]) {
 
 function suggestedTarget() {
   if (!unclassified.value) return "";
-  if (suggest.value) return suggest.value;
   const chosen = books.value.filter((book) => picked.value.has(book.id));
   const names = new Set(chosen.map((book) => book.suggested_category).filter(Boolean));
   if (chosen.length === picked.value.size && names.size === 1 && chosen.every((book) => book.suggested_category)) {
@@ -1458,6 +1525,7 @@ onMounted(async () => {
   threshold.value = settings.batch_threshold || 50;
   classifyShare.value = settings.classify_share || "";
   smbHost.value = settings.smb_host || "";
+  if (organized.value) await loadDirFolders();
   await load(1);
 });
 </script>
