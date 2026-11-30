@@ -1933,6 +1933,57 @@ def _write_target(conn, book_id: int):
     return writable[0] if writable else None
 
 
+_META_SNAPSHOT_COLUMNS = (
+    "title",
+    "subtitle",
+    "series",
+    "series_index",
+    "language",
+    "publisher",
+    "pubdate",
+    "isbn",
+    "description",
+    "rating",
+    "lock_title",
+    "lock_authors",
+    "lock_tags",
+    "lock_series",
+)
+
+
+def _snapshot_book_meta(conn, book_id: int, row=None) -> dict | None:
+    """回写前记下索引字段，失败时用于还原。"""
+    current = row or conn.execute("SELECT * FROM books WHERE id=?", (book_id,)).fetchone()
+    if not current:
+        return None
+    data = {key: current[key] for key in _META_SNAPSHOT_COLUMNS}
+    data["id"] = int(current["id"])
+    data["authors"] = _split_stored(current["authors_text"])
+    data["tags"] = _split_stored(current["tags_text"])
+    return data
+
+
+def _restore_book_meta(db: Database, snapshot: dict | None) -> None:
+    """回写失败后把索引/锁/作者标签关系滚回写前状态。"""
+    if not snapshot:
+        return
+    book_id = int(snapshot["id"])
+    with db.transaction() as conn:
+        exists = conn.execute("SELECT id FROM books WHERE id=?", (book_id,)).fetchone()
+        if not exists:
+            return
+        assignments = {
+            key: snapshot.get(key) or (0 if key.startswith("lock_") else "")
+            for key in _META_SNAPSHOT_COLUMNS
+        }
+        assignments["series_index_num"] = series_num(str(assignments.get("series_index") or ""))
+        sets = ", ".join(f"{key}=?" for key in assignments)
+        conn.execute(f"UPDATE books SET {sets} WHERE id=?", (*assignments.values(), book_id))
+        set_authors(conn, book_id, list(snapshot.get("authors") or []))
+        set_tags(conn, book_id, list(snapshot.get("tags") or []))
+        refresh_fts(conn, book_id)
+
+
 def write_back_fields(db: Database, book_id: int, fields: dict) -> dict:
     """只把改过的字段写回该书主格式文件，不影响同书其他格式，也不改其他图书。"""
     from .metadata import write_book_fields
@@ -2022,9 +2073,10 @@ def edit_book_tags(db: Database, book_ids: list[int], mode: str, tags: list[str]
     marks = ",".join("?" for _ in ids)
     changed: list[int] = []
     failed: list[dict] = []
+    snapshots: dict[int, dict] = {}
     with db.transaction() as conn:
         rows = conn.execute(
-            f"SELECT id, tags_text, missing FROM books WHERE id IN ({marks})",
+            f"SELECT * FROM books WHERE id IN ({marks})",
             ids,
         ).fetchall()
         found = {int(row["id"]): row for row in rows}
@@ -2043,13 +2095,23 @@ def edit_book_tags(db: Database, book_ids: list[int], mode: str, tags: list[str]
                 updated = list(incoming)
             if updated == current:
                 continue
+            snap = _snapshot_book_meta(conn, book_id, row)
+            if snap:
+                snapshots[book_id] = snap
             set_tags(conn, book_id, updated)
             conn.execute("UPDATE books SET lock_tags=1 WHERE id=?", (book_id,))
             refresh_fts(conn, book_id)
             changed.append(book_id)
     report = write_back_tags(db, changed) if changed else {"written": 0, "failed": []}
+    rolled_back = 0
+    for item in report["failed"]:
+        snap = snapshots.get(int(item["id"]))
+        if not snap:
+            continue
+        _restore_book_meta(db, snap)
+        rolled_back += 1
     return {
-        "updated": len(changed),
+        "updated": len(changed) - rolled_back,
         "written": report["written"],
         "failed": failed + report["failed"],
         "unchanged": len(ids) - len(changed) - len(failed),
@@ -2071,6 +2133,8 @@ def rename_marked_books(db: Database, book_ids: list[int]) -> dict:
     written = 0
     failed: list[dict] = []
     for book_id in ids:
+        with db.transaction() as conn:
+            snap = _snapshot_book_meta(conn, book_id)
         try:
             outcome = _rename_marked_book(db, book_id, suggest_title)
         except (OSError, ValueError) as exc:
@@ -2081,12 +2145,14 @@ def rename_marked_books(db: Database, book_ids: list[int]) -> dict:
         if outcome.get("error"):
             failed.append({"id": book_id, "error": outcome["error"]})
             continue
+        report = write_back_fields(db, book_id, outcome["fields"])
+        if report["failed"]:
+            _restore_book_meta(db, snap)
+            failed.append({"id": book_id, "error": report["failed"][0]["error"]})
+            continue
         if outcome.get("changed"):
             renamed += 1
-        report = write_back_fields(db, book_id, outcome["fields"])
         written += report["written"]
-        if report["failed"]:
-            failed.append({"id": book_id, "error": report["failed"][0]["error"]})
     return {"renamed": renamed, "written": written, "failed": failed}
 
 
@@ -2100,6 +2166,8 @@ def rename_leading_numbers(db: Database, book_ids: list[int]) -> dict:
     written = 0
     failed: list[dict] = []
     for book_id in ids:
+        with db.transaction() as conn:
+            snap = _snapshot_book_meta(conn, book_id)
         try:
             outcome = _rename_one_leading_number(db, book_id)
         except (OSError, ValueError) as exc:
@@ -2110,12 +2178,14 @@ def rename_leading_numbers(db: Database, book_ids: list[int]) -> dict:
         if outcome.get("error"):
             failed.append({"id": book_id, "error": outcome["error"]})
             continue
+        report = write_back_fields(db, book_id, outcome["fields"])
+        if report["failed"]:
+            _restore_book_meta(db, snap)
+            failed.append({"id": book_id, "error": report["failed"][0]["error"]})
+            continue
         if outcome.get("changed"):
             renamed += 1
-        report = write_back_fields(db, book_id, outcome["fields"])
         written += report["written"]
-        if report["failed"]:
-            failed.append({"id": book_id, "error": report["failed"][0]["error"]})
     return {"renamed": renamed, "written": written, "failed": failed}
 
 
@@ -2193,6 +2263,8 @@ def replace_book_titles(
         if runner is not None and runner.checkpoint() == "cancelled":
             stopped = True
             break
+        with db.transaction() as conn:
+            snap = _snapshot_book_meta(conn, book_id)
         try:
             outcome = (
                 _replace_one_title(db, book_id, terms, replace)
@@ -2208,11 +2280,13 @@ def replace_book_titles(
         elif outcome.get("error"):
             failed.append({"id": book_id, "error": outcome["error"]})
         else:
-            updated += 1
             back = write_back_fields(db, book_id, outcome["fields"])
-            written += back["written"]
             if back["failed"]:
+                _restore_book_meta(db, snap)
                 failed.append({"id": book_id, "error": back["failed"][0]["error"]})
+            else:
+                updated += 1
+                written += back["written"]
         report(index)
     return {
         "updated": updated,
@@ -2354,6 +2428,7 @@ def update_book(db: Database, book_id: int, payload: dict) -> dict:
         row = conn.execute("SELECT * FROM books WHERE id=?", (book_id,)).fetchone()
         if not row:
             raise ValueError("图书不存在")
+        snapshot = _snapshot_book_meta(conn, book_id, row)
         assignments: dict[str, Any] = {}
         if "title" in payload:
             assignments["title"] = (payload.get("title") or "").strip()
@@ -2398,14 +2473,16 @@ def update_book(db: Database, book_id: int, payload: dict) -> dict:
     result = get_book(db, book_id)
     if changed:
         report = write_back_fields(db, book_id, changed)
-        if report["written"]:
+        if report["failed"]:
+            _restore_book_meta(db, snapshot)
+            result = get_book(db, book_id)
+            result["meta_error"] = report["failed"][0]["error"]
+            result["opf_error"] = result["meta_error"]
+        elif report["written"]:
             result["meta_written"] = True
             result["meta_fields"] = list(changed)
             result["opf_written"] = True
             result["opf_fields"] = list(changed)
-        if report["failed"]:
-            result["meta_error"] = report["failed"][0]["error"]
-            result["opf_error"] = result["meta_error"]
     if filename is not None:
         try:
             renamed = rename_book_filename(db, book_id, str(filename))
@@ -2466,6 +2543,7 @@ def rename_tag(db: Database, tag_id: int, name: str) -> dict:
     name = (name or "").strip()
     if not name:
         raise ValueError("标签名无效")
+    snapshots: dict[int, dict] = {}
     with db.transaction() as conn:
         current = conn.execute("SELECT * FROM tags WHERE id=?", (tag_id,)).fetchone()
         if not current:
@@ -2473,25 +2551,38 @@ def rename_tag(db: Database, tag_id: int, name: str) -> dict:
         other = conn.execute("SELECT id FROM tags WHERE name=? AND id<>?", (name, tag_id)).fetchone()
         if other:
             raise ValueError("已有同名标签，请改用合并")
-        conn.execute("UPDATE tags SET name=? WHERE id=?", (name, tag_id))
         books = conn.execute("SELECT book_id FROM book_tags WHERE tag_id=?", (tag_id,)).fetchall()
+        for row in books:
+            book_id = int(row["book_id"])
+            snap = _snapshot_book_meta(conn, book_id)
+            if snap:
+                snapshots[book_id] = snap
+        conn.execute("UPDATE tags SET name=? WHERE id=?", (name, tag_id))
         for row in books:
             _rewrite_text(conn, row["book_id"])
             conn.execute("UPDATE books SET lock_tags=1 WHERE id=?", (row["book_id"],))
         book_ids = [int(row["book_id"]) for row in books]
     report = write_back_tags(db, book_ids) if book_ids else {"written": 0, "failed": []}
+    for item in report["failed"]:
+        _restore_book_meta(db, snapshots.get(int(item["id"])))
     return {"id": tag_id, "name": name, "written": report["written"], "failed": report["failed"]}
 
 
 def merge_tags(db: Database, source_id: int, target_id: int) -> dict:
     if source_id == target_id:
         raise ValueError("不能把标签合并到自己")
+    snapshots: dict[int, dict] = {}
     with db.transaction() as conn:
         source = conn.execute("SELECT * FROM tags WHERE id=?", (source_id,)).fetchone()
         target = conn.execute("SELECT * FROM tags WHERE id=?", (target_id,)).fetchone()
         if not source or not target:
             raise ValueError("标签不存在")
         links = conn.execute("SELECT book_id FROM book_tags WHERE tag_id=?", (source_id,)).fetchall()
+        for row in links:
+            book_id = int(row["book_id"])
+            snap = _snapshot_book_meta(conn, book_id)
+            if snap:
+                snapshots[book_id] = snap
         for row in links:
             exists = conn.execute(
                 "SELECT 1 FROM book_tags WHERE book_id=? AND tag_id=?",
@@ -2512,6 +2603,8 @@ def merge_tags(db: Database, source_id: int, target_id: int) -> dict:
         conn.execute("DELETE FROM tags WHERE id=?", (source_id,))
         book_ids = [int(row["book_id"]) for row in links]
     report = write_back_tags(db, book_ids) if book_ids else {"written": 0, "failed": []}
+    for item in report["failed"]:
+        _restore_book_meta(db, snapshots.get(int(item["id"])))
     return {"id": target_id, "name": target["name"], "written": report["written"], "failed": report["failed"]}
 
 
