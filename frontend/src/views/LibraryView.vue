@@ -29,13 +29,14 @@
         <span class="spacer"></span>
         <button class="primary" :disabled="blocked || !picked.size" @click="askMove">移动到…{{ picked.size ? `（${picked.size}）` : "" }}</button>
         <button class="danger" :disabled="blocked || !picked.size" @click="removeBooks">删除所选</button>
-        <button class="danger" :disabled="!picked.size" @click="renamePicked">重命名标记</button>
+        <button class="danger" :disabled="!picked.size" @click="renamePicked">批量重命名</button>
         <button class="ghost" :disabled="blocked" @click="scan">{{ scanLabel }}</button>
         <button class="danger" :disabled="blocked" @click="clearRecords">清空扫描记录</button>
       </div>
       <div v-else class="toolbar-actions">
         <button class="primary" :disabled="blocked || !picked.size" @click="askMove">移动到…{{ picked.size ? `（${picked.size}）` : "" }}</button>
         <button class="ghost" :disabled="blocked || !picked.size" @click="askReplace">批量替换</button>
+        <button class="ghost" :disabled="!picked.size" @click="renamePicked">批量重命名</button>
         <button class="danger" :disabled="blocked || !picked.size" @click="removeBooks">删除所选</button>
         <span class="muted picked-count">已选 {{ picked.size }} / {{ total }} 本</span>
         <details ref="moreBox" class="more">
@@ -129,7 +130,6 @@
               <span class="poster-name">
                 <button class="book-title" :class="{ bad: book.title_issue === 'brackets' }" :title="book.title || '未命名'" @click.stop="detailId = book.id">{{ book.title || "未命名" }}</button>
                 <span v-if="book.name_conflict" class="mark">同名</span>
-                <span v-if="book.title_issue === 'brackets'" class="mark bad">《》</span>
                 <button v-if="book.title_issue === 'brackets'" type="button" class="rename-one" :disabled="renaming.has(book.id)" :title="`改为「${book.title_suggestion}」`" @click.stop="renameMarked([book])">重命名</button>
                 <button v-if="stripLeadingNumber(book.title)" type="button" class="rename-one" :disabled="renaming.has(book.id)" :title="`改为「${stripLeadingNumber(book.title)}」`" @click.stop="stripNumberTitle(book)">去数字</button>
               </span>
@@ -173,7 +173,6 @@
               <td>
                 <button class="book-title" :class="{ bad: book.title_issue === 'brackets' }" @click="detailId = book.id">{{ book.title || "未命名" }}</button>
                 <span v-if="book.name_conflict" class="mark">同名</span>
-                <span v-if="book.title_issue === 'brackets'" class="mark bad">《》</span>
                 <button v-if="book.title_issue === 'brackets'" type="button" class="rename-one" :disabled="renaming.has(book.id)" :title="`改为「${book.title_suggestion}」`" @click="renameMarked([book])">重命名</button>
                 <div class="muted" v-if="book.series">{{ book.series }} #{{ book.series_index }}</div>
               </td>
