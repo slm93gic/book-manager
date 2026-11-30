@@ -39,6 +39,7 @@ from .catalog import (
     update_book,
     update_folder,
     set_folders_books_hidden,
+    set_title_initial_hidden,
     write_back_tags,
 )
 from .ai import suggest_book_metadata, verify_ai_config
@@ -230,6 +231,13 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
     def folders_visibility(body: FolderVisibilityBody, request: Request):
         return set_folders_books_hidden(active_db(request), body.books_hidden)
 
+    @app.post("/api/title-initials/visibility")
+    def title_initials_visibility(body: TitleInitialVisibilityBody, request: Request):
+        try:
+            return set_title_initial_hidden(active_db(request), body.key, body.books_hidden)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
     @app.patch("/api/folders/{folder_id}")
     def patch_folder(folder_id: int, body: FolderPatch, request: Request):
         try:
@@ -377,9 +385,13 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
     @app.get("/api/covers/{book_id}")
     def cover(book_id: int, request: Request):
         path = cover_path(active_db(request), book_id)
-        if not path:
-            raise HTTPException(404, "没有封面")
-        return FileResponse(path, media_type="image/jpeg")
+        if path:
+            return FileResponse(path, media_type="image/jpeg")
+        fallback = _default_cover_path()
+        if fallback:
+            media = "image/png" if fallback.suffix.lower() == ".png" else "image/svg+xml"
+            return FileResponse(fallback, media_type=media)
+        raise HTTPException(404, "没有封面")
 
     @app.post("/api/moves")
     def moves(body: MoveBody, request: Request):
@@ -611,6 +623,10 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
     dist = REPO / "frontend" / "dist"
     if dist.exists():
 
+        @app.api_route("/api/{full_path:path}", methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"])
+        def api_fallback(full_path: str):
+            raise HTTPException(404, "接口不存在")
+
         @app.get("/{full_path:path}")
         def spa(full_path: str):
             candidate = dist / full_path
@@ -672,6 +688,11 @@ class FolderPatch(BaseModel):
 
 class FolderVisibilityBody(BaseModel):
     books_hidden: bool
+
+
+class TitleInitialVisibilityBody(BaseModel):
+    books_hidden: bool
+    key: str | None = None
 
 
 class BookPatch(BaseModel):
@@ -751,6 +772,18 @@ class RuleRun(BaseModel):
     scope: str
     book_ids: list[int] = Field(default_factory=list)
     confirmed: bool = False
+
+
+def _default_cover_path() -> Path | None:
+    for candidate in (
+        REPO / "frontend" / "dist" / "default-cover.png",
+        REPO / "frontend" / "public" / "default-cover.png",
+        REPO / "frontend" / "dist" / "default-cover.svg",
+        REPO / "frontend" / "public" / "default-cover.svg",
+    ):
+        if candidate.is_file():
+            return candidate
+    return None
 
 
 def _token_from(request: Request) -> str:

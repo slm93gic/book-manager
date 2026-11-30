@@ -1396,35 +1396,128 @@ def _like_term(term: str) -> tuple[str, list]:
     return clause, [pattern] * len(_SEARCH_COLUMNS)
 
 
-_TITLE_STRIP_CHARS = "《「『【（(\"[“‘〈》」』】）)]\"'”’ \t"
+_TITLE_STRIP_CHARS = (
+    "《「『【〔［（(\"[“‘〈》」』】〕］）)]\"'”’"
+    " \t\r\n\u3000\ufeff\u200b\u200c\u200d\ufeff"
+    "_*·•．.。、，,;；:：!！?？~～—–-<>{}【】「」『』…⋯`´'"
+)
+_OTHER_BUCKET = "#"
+_HIDDEN_TITLE_INITIALS_KEY = "hidden_title_initials"
+
+
+def _normalize_initial_char(ch: str) -> str:
+    code = ord(ch)
+    if 0xFF10 <= code <= 0xFF19:
+        return chr(code - 0xFF10 + ord("0"))
+    if 0xFF21 <= code <= 0xFF3A:
+        return chr(code - 0xFF21 + ord("A"))
+    if 0xFF41 <= code <= 0xFF5A:
+        return chr(code - 0xFF41 + ord("A"))
+    return ch
+
+
+def _pinyin_letter(ch: str) -> str:
+    try:
+        from pypinyin import Style, lazy_pinyin
+    except ImportError:
+        return ""
+    try:
+        letters = lazy_pinyin(ch, style=Style.FIRST_LETTER, errors="ignore")
+        if letters and letters[0] and letters[0][0].isalpha():
+            return letters[0][0].upper()
+    except Exception:
+        return ""
+    return ""
 
 
 def title_initial(title: str | None) -> str:
-    text = str(title or "").strip().lstrip(_TITLE_STRIP_CHARS).strip()
-    if not text:
-        return "#"
-    ch = text[0]
+    """取书名首字母：英文/数字原样，汉字转拼音首字母；跳过前导符号与 BOM。"""
+    text = str(title or "").strip()
+    i = 0
+    length = len(text)
+    while i < length and text[i] in _TITLE_STRIP_CHARS:
+        i += 1
+    if i >= length:
+        return _OTHER_BUCKET
+    ch = _normalize_initial_char(text[i])
     if ch.isascii() and ch.isalpha():
         return ch.upper()
     if ch.isdigit():
-        return "0-9"
-    if "\u4e00" <= ch <= "\u9fff":
-        try:
-            from pypinyin import Style, lazy_pinyin
-
-            letters = lazy_pinyin(ch, style=Style.FIRST_LETTER, errors="ignore")
-            if letters and letters[0] and letters[0][0].isalpha():
-                return letters[0][0].upper()
-        except Exception:
-            pass
-    return "#"
+        return ch
+    letter = _pinyin_letter(ch)
+    if letter:
+        return letter
+    return _OTHER_BUCKET
 
 
 def _normalize_title_initial_key(key: str | None) -> str:
-    token = str(key or "").strip().upper()
-    if token == "其他":
-        return "#"
-    return token
+    token = str(key or "").strip()
+    if not token:
+        return ""
+    if token == "其他" or token.startswith("其他/") or token == "#" or token.startswith("#/"):
+        return _OTHER_BUCKET
+    if token.isdigit() and len(token) == 1:
+        return token
+    return token.upper()
+
+
+def _matches_title_initial(title: str | None, token: str) -> bool:
+    return title_initial(title) == token
+
+
+def _hidden_title_initials(db: Database) -> set[str]:
+    """旧版「其他/字符」键合并为单一 #。"""
+    raw = set(json_list(db.setting(_HIDDEN_TITLE_INITIALS_KEY)))
+    out: set[str] = set()
+    other = False
+    for item in raw:
+        text = str(item or "")
+        if text == "#" or text.startswith("#/"):
+            other = True
+        elif text:
+            out.add(text)
+    if other:
+        out.add(_OTHER_BUCKET)
+    return out
+
+
+def _is_title_initial_hidden(value: str, hidden: set[str]) -> bool:
+    if value.startswith("#/"):
+        return _OTHER_BUCKET in hidden
+    return value in hidden
+
+
+def _save_hidden_title_initials(db: Database, hidden: set[str]) -> None:
+    db.set_setting(
+        _HIDDEN_TITLE_INITIALS_KEY,
+        json.dumps(sorted(hidden), ensure_ascii=False),
+    )
+
+
+def _all_title_initials(db: Database) -> set[str]:
+    with db.transaction() as conn:
+        rows = conn.execute(f"SELECT b.title {_from_sql()} WHERE b.missing=0").fetchall()
+    values = {title_initial(row["title"]) for row in rows}
+    values.discard("")
+    return values
+
+
+def set_title_initial_hidden(db: Database, key: str | None, hidden: bool) -> dict:
+    current = _hidden_title_initials(db)
+    if key is None:
+        current = _all_title_initials(db) if hidden else set()
+        _save_hidden_title_initials(db, current)
+        return {"books_hidden": 1 if hidden else 0, "keys": sorted(current), "updated": len(current)}
+
+    token = _normalize_title_initial_key(key)
+    if not token:
+        raise ValueError("目录无效")
+    if hidden:
+        current.add(token)
+    else:
+        current.discard(token)
+    _save_hidden_title_initials(db, current)
+    return {"key": token, "books_hidden": 1 if hidden else 0, "keys": sorted(current)}
 
 
 def _restrict_title_initial(conn, where: str, params: list, key: str | None) -> tuple[str, list]:
@@ -1432,27 +1525,51 @@ def _restrict_title_initial(conn, where: str, params: list, key: str | None) -> 
     if not token:
         return where, params
     rows = conn.execute(f"SELECT b.id, b.title {_from_sql()} WHERE {where}", params).fetchall()
-    ids = [int(row["id"]) for row in rows if title_initial(row["title"]) == token]
+    ids = [int(row["id"]) for row in rows if _matches_title_initial(row["title"], token)]
     if not ids:
         return "1=0", []
     marks = ",".join("?" for _ in ids)
     return f"({where}) AND b.id IN ({marks})", [*params, *ids]
 
 
-def _title_initial_suggestions(conn, where: str, params: list) -> list[dict]:
+def _exclude_hidden_title_initials(conn, db: Database, where: str, params: list) -> tuple[str, list]:
+    hidden = _hidden_title_initials(db)
+    if not hidden:
+        return where, params
+    rows = conn.execute(f"SELECT b.id, b.title {_from_sql()} WHERE {where}", params).fetchall()
+    ids = [
+        int(row["id"])
+        for row in rows
+        if not _is_title_initial_hidden(title_initial(row["title"]), hidden)
+    ]
+    if not ids:
+        return "1=0", []
+    marks = ",".join("?" for _ in ids)
+    return f"({where}) AND b.id IN ({marks})", [*params, *ids]
+
+
+def _title_initial_suggestions(conn, db: Database, where: str, params: list) -> list[dict]:
     from collections import Counter
 
     rows = conn.execute(f"SELECT b.title {_from_sql()} WHERE {where}", params).fetchall()
     counts = Counter(title_initial(row["title"]) for row in rows)
+    hidden = _hidden_title_initials(db)
 
     def sort_key(name: str) -> tuple:
-        if name == "0-9":
+        if name.isdigit():
             return (1, name)
-        if name == "#":
+        if name == _OTHER_BUCKET:
             return (2, name)
         return (0, name)
 
-    return [{"name": name, "count": counts[name]} for name in sorted(counts, key=sort_key)]
+    return [
+        {
+            "name": name,
+            "count": counts[name],
+            "books_hidden": 1 if _is_title_initial_hidden(name, hidden) else 0,
+        }
+        for name in sorted(counts, key=sort_key)
+    ]
 
 
 def _filters(conn, args: dict, config: dict) -> tuple[str, list]:
@@ -1572,6 +1689,8 @@ def list_books(db: Database, args: dict) -> dict:
         where, params = _filters(conn, filter_args, config)
         if title_key:
             where, params = _restrict_title_initial(conn, where, params, title_key)
+        if use_title_index and not args.get("include_hidden"):
+            where, params = _exclude_hidden_title_initials(conn, db, where, params)
         total = conn.execute(f"SELECT COUNT(*) AS n {_from_sql()} WHERE {where}", params).fetchone()["n"]
         limit_sql = "" if unpaged else "LIMIT ? OFFSET ?"
         limit_params = () if unpaged else (page_size, (page - 1) * page_size)
@@ -1593,7 +1712,7 @@ def list_books(db: Database, args: dict) -> dict:
             page_size = total
         if use_title_index:
             facet_where, facet_params = _filters(conn, filter_args, config)
-            suggestions = _title_initial_suggestions(conn, facet_where, facet_params)
+            suggestions = _title_initial_suggestions(conn, db, facet_where, facet_params)
         else:
             suggestion_rows = conn.execute(
                 """
@@ -1641,6 +1760,8 @@ def list_book_ids(db: Database, args: dict) -> dict:
         where, params = _filters(conn, filter_args, config)
         if title_key:
             where, params = _restrict_title_initial(conn, where, params, title_key)
+        if bool(args.get("unclassified") or args.get("title_index")) and not args.get("include_hidden"):
+            where, params = _exclude_hidden_title_initials(conn, db, where, params)
         rows = conn.execute(f"SELECT b.id {_from_sql()} WHERE {where} ORDER BY b.id", params).fetchall()
     ids = [int(row["id"]) for row in rows]
     return {"ids": ids, "total": len(ids)}

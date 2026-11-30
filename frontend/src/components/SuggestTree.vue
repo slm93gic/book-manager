@@ -1,33 +1,81 @@
 <template>
   <div class="tree panel suggest-tree">
-    <div class="panel-head"><h2>{{ heading }}</h2></div>
+    <div class="panel-head">
+      <h2>{{ heading }}</h2>
+      <button
+        v-if="initialIndex"
+        type="button"
+        class="tree-eye tree-bulk-eye"
+        :class="{ off: allHidden }"
+        :title="allHidden ? '一键显示全部目录图书' : '一键隐藏全部目录图书'"
+        @click="toggleAllVisibility"
+      >{{ allHidden ? "🙈" : "👁" }}</button>
+    </div>
     <div class="tree-item" :class="{ active: !selected }" @click="emit('select', '')">
       <strong>全部</strong>
     </div>
-    <SuggestNodes :nodes="tree" :selected="selected" :opened="opened" :flat="flat" @select="emit('select', $event)" @toggle="toggle" />
+    <SuggestNodes
+      :nodes="tree"
+      :selected="selected"
+      :opened="opened"
+      :flat="flat || initialIndex"
+      :show-visibility="initialIndex"
+      @select="emit('select', $event)"
+      @toggle="toggle"
+      @visibility="toggleVisibility"
+    />
     <p v-if="!items.length" class="muted">{{ emptyText }}</p>
   </div>
 </template>
 
 <script setup lang="ts">
 import { computed, defineComponent, h, ref, watch } from "vue";
+import { api } from "../api";
 
-type SuggestItem = { name: string; count: number };
+type SuggestItem = { name: string; count: number; books_hidden?: number };
 type SuggestNode = SuggestItem & { children: SuggestNode[] };
 
 const props = withDefaults(
-  defineProps<{ items: SuggestItem[]; selected: string; flat?: boolean; heading?: string; emptyText?: string }>(),
-  { flat: false, heading: "推荐分类", emptyText: "还没有推荐分类。" },
+  defineProps<{
+    items: SuggestItem[];
+    selected: string;
+    flat?: boolean;
+    initialIndex?: boolean;
+    heading?: string;
+    emptyText?: string;
+    store?: string;
+  }>(),
+  { flat: false, initialIndex: false, heading: "推荐分类", emptyText: "还没有推荐分类。", store: "library" },
 );
-const emit = defineEmits<{ select: [string] }>();
+const emit = defineEmits<{ select: [string]; visibility: [] }>();
 const opened = ref<Record<string, boolean>>({});
+const localHidden = ref<Record<string, number>>({});
 
-const tree = computed(() => (props.flat ? buildFlatTree(props.items) : buildSuggestTree(props.items)));
+watch(
+  () => props.items,
+  (items) => {
+    const next: Record<string, number> = {};
+    for (const item of items) next[item.name] = Number(item.books_hidden || 0);
+    localHidden.value = next;
+  },
+  { immediate: true },
+);
+
+const tree = computed(() => {
+  if (props.initialIndex || props.flat) return buildFlatTree(props.items, localHidden.value);
+  return buildSuggestTree(props.items);
+});
+
+const allHidden = computed(() => {
+  if (!props.items.length) return false;
+  return props.items.every((item) => !!Number(localHidden.value[item.name] ?? item.books_hidden ?? 0));
+});
 
 watch(
   () => props.selected,
   (name) => {
-    if (!name || props.flat) return;
+    if (!name) return;
+    if (props.flat || props.initialIndex) return;
     const path = findPath(tree.value, name);
     if (!path) return;
     const next = { ...opened.value };
@@ -36,6 +84,7 @@ watch(
     });
     opened.value = next;
   },
+  { immediate: true },
 );
 
 function toggle(name: string) {
@@ -43,8 +92,39 @@ function toggle(name: string) {
 }
 
 function displayName(name: string) {
-  if (name === "#") return "其他";
+  if (name === "#" || name.startsWith("#/")) return "其他";
   return name;
+}
+
+function isActive(selected: string, name: string) {
+  if (selected === name) return true;
+  if (name === "#" && (selected === "#" || selected.startsWith("#/"))) return true;
+  return false;
+}
+
+async function setVisibility(key: string | null, hidden: boolean) {
+  await api(`/api/title-initials/visibility?store=${props.store || "library"}`, {
+    method: "POST",
+    body: JSON.stringify({ books_hidden: hidden, key }),
+  });
+  const value = hidden ? 1 : 0;
+  if (key == null) {
+    const next: Record<string, number> = {};
+    for (const item of props.items) next[item.name] = value;
+    localHidden.value = next;
+  } else {
+    localHidden.value = { ...localHidden.value, [key]: value };
+  }
+  emit("visibility");
+}
+
+async function toggleVisibility(name: string) {
+  const hidden = !Number(localHidden.value[name] || 0);
+  await setVisibility(name, hidden);
+}
+
+async function toggleAllVisibility() {
+  await setVisibility(null, !allHidden.value);
 }
 
 const SuggestNodes = defineComponent({
@@ -54,8 +134,9 @@ const SuggestNodes = defineComponent({
     selected: { type: String, default: "" },
     opened: { type: Object, required: true },
     flat: { type: Boolean, default: false },
+    showVisibility: { type: Boolean, default: false },
   },
-  emits: ["select", "toggle"],
+  emits: ["select", "toggle", "visibility"],
   setup(nodeProps, { emit: nodeEmit }) {
     return () =>
       h(
@@ -65,7 +146,13 @@ const SuggestNodes = defineComponent({
             h(
               "div",
               {
-                class: ["tree-item", { active: nodeProps.selected === node.name }],
+                class: [
+                  "tree-item",
+                  {
+                    active: isActive(nodeProps.selected, node.name),
+                    dimmed: !!Number(node.books_hidden || 0),
+                  },
+                ],
                 title: `${displayName(node.name)}（${node.count}）`,
                 onClick: () => nodeEmit("select", node.name),
               },
@@ -89,6 +176,21 @@ const SuggestNodes = defineComponent({
                     : h("span", { class: "tree-toggle tree-leaf" }, "📁"),
                 h("span", { class: "suggest-name" }, displayName(node.name)),
                 h("span", { class: "suggest-count" }, String(node.count)),
+                nodeProps.showVisibility
+                  ? h(
+                      "button",
+                      {
+                        class: ["tree-eye", { off: !!Number(node.books_hidden || 0) }],
+                        type: "button",
+                        title: Number(node.books_hidden || 0) ? "显示该目录图书" : "隐藏该目录图书",
+                        onClick: (event: Event) => {
+                          event.stopPropagation();
+                          nodeEmit("visibility", node.name);
+                        },
+                      },
+                      Number(node.books_hidden || 0) ? "🙈" : "👁",
+                    )
+                  : null,
               ],
             ),
             !nodeProps.flat && node.children.length && nodeProps.opened[node.name]
@@ -98,8 +200,10 @@ const SuggestNodes = defineComponent({
                     selected: nodeProps.selected,
                     opened: nodeProps.opened,
                     flat: false,
+                    showVisibility: nodeProps.showVisibility,
                     onSelect: (name: string) => nodeEmit("select", name),
                     onToggle: (name: string) => nodeEmit("toggle", name),
+                    onVisibility: (name: string) => nodeEmit("visibility", name),
                   }),
                 ])
               : null,
@@ -114,15 +218,19 @@ function codeOf(name: string) {
   return matched ? matched[0] : "";
 }
 
-function buildFlatTree(items: SuggestItem[]): SuggestNode[] {
+function buildFlatTree(items: SuggestItem[], hiddenMap: Record<string, number> = {}): SuggestNode[] {
   const rank = (name: string) => {
-    if (name === "0-9") return 1;
-    if (name === "#") return 2;
+    if (/^\d$/.test(name)) return 1;
+    if (name === "#" || name.startsWith("#/")) return 2;
     return 0;
   };
   return [...items]
     .sort((a, b) => rank(a.name) - rank(b.name) || a.name.localeCompare(b.name, "en"))
-    .map((item) => ({ ...item, children: [] }));
+    .map((item) => ({
+      ...item,
+      books_hidden: Number(hiddenMap[item.name] ?? item.books_hidden ?? 0),
+      children: [],
+    }));
 }
 
 function buildSuggestTree(items: SuggestItem[]): SuggestNode[] {

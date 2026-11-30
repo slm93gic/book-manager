@@ -34,7 +34,7 @@
             :class="{ placeholder: !showCover }"
             :src="showCover ? coverUrl(book.id, store || 'library') : defaultCover"
             alt=""
-            @error="hideCover"
+            @error="coverFallback($event, hideCover)"
           />
           <p class="muted">来源 {{ book.metadata_source || "未知" }} · 可信度 {{ book.confidence || "未知" }} · {{ formatList }}</p>
         </div>
@@ -139,7 +139,7 @@
 
 <script setup lang="ts">
 import { computed, reactive, ref, watch } from "vue";
-import { api, ApiError, coverUrl, defaultCover } from "../api";
+import { api, ApiError, coverFallback, coverUrl, defaultCover } from "../api";
 
 const props = defineProps<{ bookId: number | null; store?: string }>();
 const emit = defineEmits<{ close: []; saved: [] }>();

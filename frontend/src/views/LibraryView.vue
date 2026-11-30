@@ -39,13 +39,13 @@
         <button class="ghost" :disabled="!picked.size || !!opProgress" @click="renamePicked">批量重命名</button>
         <button class="danger" :disabled="blocked || !picked.size" @click="removeBooks">删除所选</button>
         <button
-          v-if="organized"
+          v-if="organized || unclassified"
           type="button"
           class="ghost tree-bulk-eye"
-          :class="{ off: allFoldersHidden }"
-          :title="allFoldersHidden ? '一键显示全部目录图书' : '一键隐藏全部目录图书'"
-          @click="toggleAllFolderVisibility"
-        >{{ allFoldersHidden ? "🙈" : "👁" }}</button>
+          :class="{ off: organized ? allFoldersHidden : allTitleInitialsHidden }"
+          :title="(organized ? allFoldersHidden : allTitleInitialsHidden) ? '一键显示全部目录图书' : '一键隐藏全部目录图书'"
+          @click="organized ? toggleAllFolderVisibility() : toggleAllTitleInitialVisibility()"
+        >{{ (organized ? allFoldersHidden : allTitleInitialsHidden) ? "🙈" : "👁" }}</button>
         <span class="muted picked-count">已选 {{ picked.size }} / {{ total }} 本</span>
         <details ref="moreBox" class="more">
           <summary class="ghost" :aria-disabled="blocked">更多</summary>
@@ -79,12 +79,14 @@
     <div class="split" :class="{ solo: !unclassified && !organized }">
       <SuggestTree
         v-if="unclassified"
-        flat
+        initial-index
         heading="目录"
         empty-text="还没有可分组的图书。"
+        store="library"
         :items="suggestions"
         :selected="suggest"
         @select="chooseSuggest"
+        @visibility="onTitleInitialVisibility"
       />
       <FolderTree v-else :key="route.path" ref="tree" :store="store" :selected-id="selectedFolder?.id ?? null" @select="choose" @drop-books="onDrop" @visibility="onFolderVisibility" />
       <div class="panel list" :aria-busy="listLoading || busy">
@@ -103,7 +105,12 @@
               <input ref="dirSearch" v-model="dirQuery" :placeholder="unclassified ? '搜索首字母目录' : '搜索目录'" />
               <div class="dir-options">
                 <button type="button" :class="{ on: dirIsAll }" @click="pickDirAll">{{ unclassified ? "全部" : dirRootName }}</button>
-                <div v-for="item in filteredDirs" :key="item.key" class="dir-option-row" :class="{ on: item.on, dimmed: !!item.folder?.books_hidden }">
+                <div
+                  v-for="item in filteredDirs"
+                  :key="item.key"
+                  class="dir-option-row"
+                  :class="{ on: item.on, dimmed: !!(item.folder?.books_hidden || item.books_hidden) }"
+                >
                   <button type="button" class="dir-option" :class="{ on: item.on }" @click="pickDir(item)">{{ item.label }}</button>
                   <button
                     v-if="organized && item.folder"
@@ -113,6 +120,14 @@
                     :title="item.folder.books_hidden ? '显示该目录图书' : '隐藏该目录图书'"
                     @click.stop="toggleFolderVisibility(item.folder)"
                   >{{ item.folder.books_hidden ? "🙈" : "👁" }}</button>
+                  <button
+                    v-else-if="unclassified && item.suggest"
+                    type="button"
+                    class="tree-eye"
+                    :class="{ off: !!item.books_hidden }"
+                    :title="item.books_hidden ? '显示该目录图书' : '隐藏该目录图书'"
+                    @click.stop="toggleTitleInitialVisibility(item.suggest)"
+                  >{{ item.books_hidden ? "🙈" : "👁" }}</button>
                 </div>
                 <p v-if="!filteredDirs.length" class="muted">没有匹配的{{ unclassified ? "首字母目录" : "目录" }}</p>
               </div>
@@ -157,7 +172,7 @@
                   alt=""
                   draggable="false"
                   loading="lazy"
-                  @error="hiddenCovers[book.id] = true"
+                  @error="coverFallback($event, () => (hiddenCovers[book.id] = true))"
                 />
                 <span class="poster-detail">
                   <span class="fact-size">大小 {{ formatSize(book.size) }}</span>
@@ -208,7 +223,7 @@
                   :src="hiddenCovers[book.id] ? defaultCover : coverUrl(book.id, store)"
                   alt=""
                   loading="lazy"
-                  @error="hiddenCovers[book.id] = true"
+                  @error="coverFallback($event, () => (hiddenCovers[book.id] = true))"
                 />
               </td>
               <td>
@@ -398,7 +413,7 @@ import BookDrawer from "../components/BookDrawer.vue";
 import FolderTree from "../components/FolderTree.vue";
 import Pager from "../components/Pager.vue";
 import SuggestTree from "../components/SuggestTree.vue";
-import { api, ApiError, coverUrl, defaultCover, waitJob, type BookRow, type FolderNode, type Job } from "../api";
+import { api, ApiError, coverFallback, coverUrl, defaultCover, waitJob, type BookRow, type FolderNode, type Job } from "../api";
 import { scrollPageBottom, scrollPageTop } from "../scroll";
 
 const props = defineProps<{ unclassified?: boolean; organized?: boolean }>();
@@ -420,7 +435,10 @@ const listingQuery = ref("");
 const listingSuggest = ref("");
 const q = ref("");
 const suggest = ref("");
-const suggestions = ref<{ name: string; count: number }[]>([]);
+const suggestions = ref<{ name: string; count: number; books_hidden?: number }[]>([]);
+const allTitleInitialsHidden = computed(
+  () => suggestions.value.length > 0 && suggestions.value.every((item) => !!Number(item.books_hidden || 0)),
+);
 const sort = ref("name");
 const order = ref("asc");
 const recursive = ref(false);
@@ -699,7 +717,7 @@ function queryParams(nextPage?: number) {
 }
 
 function initialLabel(name: string) {
-  if (name === "#") return "其他";
+  if (name === "#" || name.startsWith("#/") || name === "其他" || name.startsWith("其他/")) return "其他";
   return name;
 }
 
@@ -735,6 +753,29 @@ async function onFolderVisibility() {
   await loadDirFolders();
   syncAllFoldersHidden();
   load(1, true);
+}
+
+async function onTitleInitialVisibility() {
+  await load(1, true);
+}
+
+async function toggleTitleInitialVisibility(key: string) {
+  const current = suggestions.value.find((item) => item.name === key);
+  const next = !Number(current?.books_hidden || 0);
+  await api(`/api/title-initials/visibility?store=${store.value}`, {
+    method: "POST",
+    body: JSON.stringify({ books_hidden: next, key }),
+  });
+  await load(1, true);
+}
+
+async function toggleAllTitleInitialVisibility() {
+  const hidden = !allTitleInitialsHidden.value;
+  await api(`/api/title-initials/visibility?store=${store.value}`, {
+    method: "POST",
+    body: JSON.stringify({ books_hidden: hidden }),
+  });
+  await load(1, true);
 }
 
 async function setAllFolderVisibility(hidden: boolean) {
@@ -800,6 +841,7 @@ const filteredDirs = computed(() => {
         label: `${initialLabel(item.name)}（${item.count}）`,
         on: suggest.value === item.name,
         suggest: item.name,
+        books_hidden: Number(item.books_hidden || 0),
       }));
   }
   return dirFolders.value

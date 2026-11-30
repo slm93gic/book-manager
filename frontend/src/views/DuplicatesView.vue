@@ -33,7 +33,7 @@
             alt=""
             draggable="false"
             loading="lazy"
-            @error="hiddenCovers[book.id] = true"
+            @error="coverFallback($event, () => (hiddenCovers[book.id] = true))"
           />
           <span class="dup-meta">
             <span class="dup-name">
@@ -63,7 +63,7 @@
 import { computed, onMounted, reactive, ref, watch } from "vue";
 import BookDrawer from "../components/BookDrawer.vue";
 import Pager from "../components/Pager.vue";
-import { api, ApiError, coverUrl, defaultCover, waitJob } from "../api";
+import { api, ApiError, coverFallback, coverUrl, defaultCover, waitJob } from "../api";
 
 const props = defineProps<{ organized?: boolean }>();
 const organized = computed(() => !!props.organized);

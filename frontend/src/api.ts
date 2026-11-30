@@ -33,13 +33,22 @@ export function saveToken(token: string) {
   localStorage.setItem("bm_token", token);
 }
 
-export const defaultCover = "/default-cover.svg";
+export const defaultCover = "/default-cover.png";
 
 export function coverUrl(bookId: number, store = "library") {
   const params = new URLSearchParams({ store });
   const token = localStorage.getItem("bm_token");
   if (token) params.set("token", token);
   return `/api/covers/${bookId}?${params}`;
+}
+
+/** 封面 404/加载失败时切到默认图，避免重复触发。 */
+export function coverFallback(event: Event, onFallback?: () => void) {
+  const img = event.currentTarget as HTMLImageElement | null;
+  if (!img || img.dataset.fallback === "1") return;
+  img.dataset.fallback = "1";
+  onFallback?.();
+  if (!img.src.includes("default-cover")) img.src = defaultCover;
 }
 
 export async function waitJob(id: number): Promise<Job> {
