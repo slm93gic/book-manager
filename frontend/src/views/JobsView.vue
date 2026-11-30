@@ -5,11 +5,12 @@
       <p v-if="total" class="stat-line"><strong>{{ total }}</strong> 个</p>
     </header>
     <div class="toolbar compact">
-      <button class="ghost" :disabled="loading" @click="load()">刷新</button>
-      <button class="danger" @click="clearRecords">清空扫描记录</button>
+      <button class="ghost" :disabled="loading || busy" @click="load()">{{ loading ? "刷新中…" : "刷新" }}</button>
+      <button class="danger" :disabled="loading || busy" @click="clearRecords">{{ busy ? "处理中…" : "清空扫描记录" }}</button>
     </div>
     <p v-if="message" class="notice error">{{ message }}</p>
-    <p v-if="!jobs.length" class="empty">没有任务。</p>
+    <p v-if="loading" class="page-loading-bar"><span class="btn-spinner dark" aria-hidden="true"></span>加载中…</p>
+    <p v-if="!jobs.length && !loading" class="empty">没有任务。</p>
     <article v-for="job in jobs" :key="job.id" class="panel job-card" :class="{ live: live(job) }">
       <div class="panel-head">
         <h2>#{{ job.id }} {{ names[job.type] || job.type }}</h2>
@@ -18,9 +19,9 @@
       <div class="sheet-body">
       <p>{{ job.message }}</p>
       <div v-if="live(job)" class="job-ops">
-        <button class="ghost" :disabled="job.status === 'paused'" @click="command(job, 'pause')">暂停</button>
-        <button class="ghost" :disabled="job.status !== 'paused'" @click="command(job, 'resume')">继续</button>
-        <button class="danger" @click="command(job, 'cancel')">取消</button>
+        <button class="ghost" :disabled="busy || job.status === 'paused'" @click="command(job, 'pause')">暂停</button>
+        <button class="ghost" :disabled="busy || job.status !== 'paused'" @click="command(job, 'resume')">继续</button>
+        <button class="danger" :disabled="busy" @click="command(job, 'cancel')">取消</button>
       </div>
       <div v-if="percent(job) !== null" class="job-track" role="progressbar" :aria-valuenow="percent(job) ?? 0" aria-valuemin="0" aria-valuemax="100">
         <div class="job-fill" :style="{ width: `${percent(job)}%` }"></div>
@@ -32,7 +33,7 @@
       <a :href="`/api/jobs/${job.id}/errors`" target="_blank">导出失败明细</a>
       </div>
     </article>
-    <Pager v-if="total" :page="page" :total="total" :page-size="pageSize" unit="个" @change="load" />
+    <Pager v-if="total" :page="page" :total="total" :page-size="pageSize" unit="个" :disabled="loading || busy" @change="load" />
   </section>
 </template>
 
@@ -47,6 +48,7 @@ const total = ref(0);
 const pageSize = 10;
 const message = ref("");
 const loading = ref(false);
+const busy = ref(false);
 const names: Record<string, string> = { scan: "扫描", move: "移动", delete: "删除", rules: "整理", replace: "替换" };
 const labels: Record<string, string> = {
   queued: "排队中",
@@ -92,23 +94,31 @@ async function load(next = page.value) {
 }
 
 async function clearRecords() {
+  if (busy.value) return;
   if (!window.confirm("清空本机扫描记录和任务列表？网盘上的图书文件会保留。")) return;
+  busy.value = true;
   message.value = "";
   try {
     await api("/api/scan/clear", { method: "POST" });
     await load();
   } catch (err) {
     message.value = err instanceof ApiError ? err.message : "清空失败";
+  } finally {
+    busy.value = false;
   }
 }
 
 async function command(job: Job, name: string) {
+  if (busy.value) return;
+  busy.value = true;
   message.value = "";
   try {
     await api(`/api/jobs/${job.id}/${name}`, { method: "POST" });
     await load();
   } catch (err) {
     message.value = err instanceof ApiError ? err.message : "操作失败";
+  } finally {
+    busy.value = false;
   }
 }
 

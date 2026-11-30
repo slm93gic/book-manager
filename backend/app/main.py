@@ -40,6 +40,7 @@ from .catalog import (
     update_folder,
     write_back_tags,
 )
+from .ai import suggest_book_metadata, verify_ai_config
 from .covers import cover_path
 from .db import Database, now
 from .jobs import JobManager, resolve_sources
@@ -178,6 +179,13 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
     def put_settings(body: SettingsBody, request: Request):
         try:
             return save_settings(request.app.state.core.db, body.model_dump(exclude_unset=True))
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+    @app.post("/api/settings/ai-verify")
+    def ai_verify(body: AiVerifyBody, request: Request):
+        try:
+            return verify_ai_config(request.app.state.core.db, body.model_dump(exclude_unset=True))
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
 
@@ -349,6 +357,17 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
     def patch_book(book_id: int, body: BookPatch, request: Request):
         try:
             return update_book(active_db(request), book_id, body.model_dump(exclude_unset=True))
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+    @app.post("/api/books/{book_id}/ai-suggest")
+    def ai_suggest_book(book_id: int, request: Request):
+        try:
+            return suggest_book_metadata(
+                active_db(request),
+                book_id,
+                settings_db=request.app.state.core.db,
+            )
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
 
@@ -625,6 +644,15 @@ class SettingsBody(BaseModel):
     inbox: list[str] | str | None = None
     concurrency: int | None = None
     batch_threshold: int | None = None
+    ai_base_url: str | None = None
+    ai_api_key: str | None = None
+    ai_model: str | None = None
+
+
+class AiVerifyBody(BaseModel):
+    ai_base_url: str | None = None
+    ai_api_key: str | None = None
+    ai_model: str | None = None
 
 
 class FolderCreate(BaseModel):
@@ -651,6 +679,7 @@ class BookPatch(BaseModel):
     rating: str | None = None
     authors: list[str] | None = None
     tags: list[str] | None = None
+    filename: str | None = None
     lock_title: bool | None = None
     lock_authors: bool | None = None
     lock_tags: bool | None = None

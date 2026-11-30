@@ -5,8 +5,8 @@
     </header>
     <div class="toolbar" :class="{ compact: unclassified || organized }">
       <div class="toolbar-search">
-        <input class="search" v-model="q" :placeholder="searchPlaceholder" @keyup.enter="load(1)" />
-        <select v-model="sort" aria-label="排序" @change="changeSort">
+        <input class="search" v-model="q" :placeholder="searchPlaceholder" :disabled="blocked" @keyup.enter="load(1)" />
+        <select v-model="sort" aria-label="排序" :disabled="blocked" @change="changeSort">
           <option value="name">文件名</option>
           <option value="title">书名</option>
           <option value="author">作者</option>
@@ -17,46 +17,51 @@
           <option value="series">丛书</option>
         </select>
         <template v-if="!(unclassified || organized)">
-          <label class="check"><input type="checkbox" v-model="recursive" /> 包含子目录</label>
-          <button class="ghost" @click="load(1)">查询</button>
+          <label class="check"><input type="checkbox" v-model="recursive" :disabled="blocked" /> 包含子目录</label>
+          <button class="ghost" :disabled="blocked" @click="load(1)">{{ listLoading ? "查询中…" : "查询" }}</button>
         </template>
       </div>
       <div v-if="!(unclassified || organized)" class="toolbar-actions">
-        <button class="ghost" @click="askFolder">{{ categoryShare ? `在 ${categoryShare} 下新建分类` : "在书库下新建分类" }}</button>
-        <button class="ghost" :disabled="!selectedFolder" @click="renameFolder">重命名</button>
-        <button class="ghost" :disabled="!selectedFolder" @click="markClassified">标为已分类</button>
-        <button class="danger" :disabled="!selectedFolder" @click="removeFolder">删除空目录</button>
+        <button class="ghost" :disabled="blocked" @click="askFolder">{{ categoryShare ? `在 ${categoryShare} 下新建分类` : "在书库下新建分类" }}</button>
+        <button class="ghost" :disabled="blocked || !selectedFolder" @click="renameFolder">重命名</button>
+        <button class="ghost" :disabled="blocked || !selectedFolder" @click="markClassified">标为已分类</button>
+        <button class="danger" :disabled="blocked || !selectedFolder" @click="removeFolder">删除空目录</button>
         <span class="spacer"></span>
-        <button class="primary" :disabled="!picked.size" @click="askMove">移动到…{{ picked.size ? `（${picked.size}）` : "" }}</button>
-        <button class="danger" :disabled="!picked.size" @click="removeBooks">删除所选</button>
-        <button class="danger" :disabled="!picked.size" @click="renamePicked">重命名标记</button>
-        <button class="ghost" @click="scan">{{ scanLabel }}</button>
-        <button class="danger" @click="clearRecords">清空扫描记录</button>
+        <button class="primary" :disabled="blocked || !picked.size" @click="askMove">移动到…{{ picked.size ? `（${picked.size}）` : "" }}</button>
+        <button class="danger" :disabled="blocked || !picked.size" @click="removeBooks">删除所选</button>
+        <button class="danger" :disabled="blocked || !picked.size" @click="renamePicked">{{ busy ? "处理中…" : "重命名标记" }}</button>
+        <button class="ghost" :disabled="blocked" @click="scan">{{ scanLabel }}</button>
+        <button class="danger" :disabled="blocked" @click="clearRecords">清空扫描记录</button>
       </div>
       <div v-else class="toolbar-actions">
-        <button class="primary" :disabled="!picked.size" @click="askMove">移动到…{{ picked.size ? `（${picked.size}）` : "" }}</button>
-        <button class="ghost" :disabled="!picked.size" @click="askReplace">批量替换</button>
-        <button class="danger" :disabled="!picked.size" @click="removeBooks">删除所选</button>
+        <button class="primary" :disabled="blocked || !picked.size" @click="askMove">移动到…{{ picked.size ? `（${picked.size}）` : "" }}</button>
+        <button class="ghost" :disabled="blocked || !picked.size" @click="askReplace">批量替换</button>
+        <button class="danger" :disabled="blocked || !picked.size" @click="removeBooks">删除所选</button>
         <span class="muted picked-count">已选 {{ picked.size }} / {{ total }} 本</span>
         <details ref="moreBox" class="more">
-          <summary class="ghost">更多</summary>
+          <summary class="ghost" :aria-disabled="blocked">更多</summary>
           <div class="more-menu">
-            <button class="ghost" @click="runMore(() => load(1))">查询</button>
-            <button class="ghost" :disabled="!selectedFolder" @click="runMore(renameFolder)">重命名</button>
-            <button class="danger" :disabled="!selectedFolder" @click="runMore(removeFolder)">清除空文件夹</button>
-            <button class="ghost" @click="runMore(scan)">{{ scanLabel }}</button>
-            <button class="danger" @click="runMore(clearRecords)">清空扫描记录</button>
+            <button class="ghost" :disabled="blocked" @click="runMore(() => load(1))">{{ listLoading ? "查询中…" : "查询" }}</button>
+            <button class="ghost" :disabled="blocked || !selectedFolder" @click="runMore(renameFolder)">重命名</button>
+            <button class="danger" :disabled="blocked || !selectedFolder" @click="runMore(removeFolder)">清除空文件夹</button>
+            <button class="ghost" :disabled="blocked" @click="runMore(scan)">{{ scanLabel }}</button>
+            <button class="danger" :disabled="blocked" @click="runMore(clearRecords)">清空扫描记录</button>
           </div>
         </details>
       </div>
     </div>
     <p v-if="message" class="notice" :class="{ error }">{{ message }}</p>
+    <p v-if="busy" class="page-loading-bar"><span class="btn-spinner dark" aria-hidden="true"></span>操作进行中…</p>
     <div class="split" :class="{ solo: !unclassified && !organized }">
       <SuggestTree v-if="unclassified" :items="suggestions" :selected="suggest" @select="chooseSuggest" />
       <FolderTree v-else :key="route.path" ref="tree" :store="store" :selected-id="selectedFolder?.id ?? null" @select="choose" @drop-books="onDrop" />
-      <div class="panel list">
+      <div class="panel list" :aria-busy="listLoading || busy">
+        <div v-if="listLoading" class="list-loading">
+          <span class="btn-spinner dark" aria-hidden="true"></span>
+          <span>加载中…</span>
+        </div>
         <div v-if="unclassified || organized" class="dir-filter">
-          <button type="button" class="dir-trigger" @click="toggleDir">
+          <button type="button" class="dir-trigger" :disabled="blocked" @click="toggleDir">
             <span>{{ dirLabel }}</span>
             <span class="dir-caret">▾</span>
           </button>
@@ -78,14 +83,14 @@
             <button class="ghost" type="button" @click="scrollPageBottom">底部</button>
           </div>
         </div>
-        <Pager v-else top :page="page" :total="total" :page-size="pageSize" unit="本" @change="load" />
+        <Pager v-else top :page="page" :total="total" :page-size="pageSize" unit="本" :disabled="blocked" @change="load" />
         <div v-if="!(unclassified || organized)" class="row list-tools">
           <span class="muted">已选 {{ picked.size }} / {{ total }} 本</span>
-          <button class="ghost" :disabled="!books.length" @click="selectPage">全选本页</button>
-          <button class="ghost" :disabled="!total" @click="selectResults">全选当前结果</button>
-          <button class="ghost" :disabled="!picked.size" @click="clearPicked">取消选择</button>
-          <button class="ghost" :disabled="!picked.size" @click="askTags">修改标签</button>
-          <button class="ghost" :disabled="!picked.size" @click="writeTags">回写标签</button>
+          <button class="ghost" :disabled="blocked || !books.length" @click="selectPage">全选本页</button>
+          <button class="ghost" :disabled="blocked || !total" @click="selectResults">全选当前结果</button>
+          <button class="ghost" :disabled="blocked || !picked.size" @click="clearPicked">取消选择</button>
+          <button class="ghost" :disabled="blocked || !picked.size" @click="askTags">修改标签</button>
+          <button class="ghost" :disabled="blocked || !picked.size" @click="writeTags">回写标签</button>
         </div>
         <template v-if="unclassified || organized">
           <div class="lib-select">
@@ -125,8 +130,8 @@
                 <button class="book-title" :class="{ bad: book.title_issue === 'brackets' }" :title="book.title || '未命名'" @click.stop="detailId = book.id">{{ book.title || "未命名" }}</button>
                 <span v-if="book.name_conflict" class="mark">同名</span>
                 <span v-if="book.title_issue === 'brackets'" class="mark bad">《》</span>
-                <button v-if="book.title_issue === 'brackets'" type="button" class="rename-one" :title="`改为「${book.title_suggestion}」`" @click.stop="renameMarked([book])">重命名</button>
-                <button v-if="stripLeadingNumber(book.title)" type="button" class="rename-one" :title="`改为「${stripLeadingNumber(book.title)}」`" @click.stop="stripNumberTitle(book)">去数字</button>
+                <button v-if="book.title_issue === 'brackets'" type="button" class="rename-one" :disabled="blocked" :title="`改为「${book.title_suggestion}」`" @click.stop="renameMarked([book])">重命名</button>
+                <button v-if="stripLeadingNumber(book.title)" type="button" class="rename-one" :disabled="blocked" :title="`改为「${stripLeadingNumber(book.title)}」`" @click.stop="stripNumberTitle(book)">去数字</button>
               </span>
             </article>
           </div>
@@ -169,7 +174,7 @@
                 <button class="book-title" :class="{ bad: book.title_issue === 'brackets' }" @click="detailId = book.id">{{ book.title || "未命名" }}</button>
                 <span v-if="book.name_conflict" class="mark">同名</span>
                 <span v-if="book.title_issue === 'brackets'" class="mark bad">《》</span>
-                <button v-if="book.title_issue === 'brackets'" type="button" class="rename-one" :title="`改为「${book.title_suggestion}」`" @click="renameMarked([book])">重命名</button>
+                <button v-if="book.title_issue === 'brackets'" type="button" class="rename-one" :disabled="blocked" :title="`改为「${book.title_suggestion}」`" @click="renameMarked([book])">重命名</button>
                 <div class="muted" v-if="book.series">{{ book.series }} #{{ book.series_index }}</div>
               </td>
               <td class="clip">{{ book.authors_text || "—" }}</td>
@@ -186,7 +191,7 @@
             <button class="ghost" type="button" @click="scrollPageTop">顶部</button>
           </div>
         </div>
-        <Pager v-else :page="page" :total="total" :page-size="pageSize" unit="本" @change="load" />
+        <Pager v-else :page="page" :total="total" :page-size="pageSize" unit="本" :disabled="blocked" @change="load" />
       </div>
     </div>
     <BookDrawer :book-id="detailId" :store="store" @close="detailId = null" @saved="load(page)" />
@@ -260,8 +265,11 @@
         <input v-else v-model="dialogValue" placeholder="分类名称，例如 小说" />
         <p v-if="dialog === 'move' && moveIds.length > threshold">数量超过 {{ threshold }}，确认后才会移动。</p>
         <div class="row" style="margin-top: 12px">
-          <button class="primary" @click="confirmDialog">确定</button>
-          <button class="ghost" @click="dialog = ''">取消</button>
+          <button class="primary" :disabled="busy" @click="confirmDialog">
+            <span v-if="busy" class="btn-spinner" aria-hidden="true"></span>
+            {{ busy ? "处理中…" : "确定" }}
+          </button>
+          <button class="ghost" :disabled="busy" @click="dialog = ''">取消</button>
         </div>
       </div>
     </div>
@@ -389,6 +397,9 @@ const pagePartial = computed(() => books.value.some((book) => picked.value.has(b
 const detailId = ref<number | null>(null);
 const message = ref("");
 const error = ref(false);
+const listLoading = ref(false);
+const busy = ref(false);
+const blocked = computed(() => listLoading.value || busy.value);
 function bookFormats(book: { formats?: string[]; primary_format?: string | null }) {
   const listed = (book.formats || []).map((item) => item.replace(/^\./, "").trim().toLowerCase()).filter(Boolean);
   if (listed.length) return listed;
@@ -660,22 +671,31 @@ async function load(next = page.value) {
   const request = ++listRequest;
   const wanted = store.value;
   page.value = next;
-  const data = await api<{ items: BookRow[]; total: number; suggestions?: { name: string; count: number }[] }>(`/api/books?${queryParams(page.value)}`);
-  if (request !== listRequest || store.value !== wanted) return;
-  books.value = data.items;
-  total.value = data.total;
-  if (unclassified.value) suggestions.value = data.suggestions || [];
-  listingQuery.value = q.value.trim();
-  listingSuggest.value = unclassified.value ? suggest.value : "";
-  const refreshSelection = unclassified.value || organized.value;
-  const selected = refreshSelection ? new Set<number>() : new Set(picked.value);
-  for (const book of data.items) {
-    if (!bookHasFormat(book)) selected.add(book.id);
-  }
-  picked.value = selected;
-  if (refreshSelection) {
-    moveIds.value = [];
-    if (dialog.value === "move") dialog.value = "";
+  listLoading.value = true;
+  try {
+    const data = await api<{ items: BookRow[]; total: number; suggestions?: { name: string; count: number }[] }>(`/api/books?${queryParams(page.value)}`);
+    if (request !== listRequest || store.value !== wanted) return;
+    books.value = data.items;
+    total.value = data.total;
+    if (unclassified.value) suggestions.value = data.suggestions || [];
+    listingQuery.value = q.value.trim();
+    listingSuggest.value = unclassified.value ? suggest.value : "";
+    const refreshSelection = unclassified.value || organized.value;
+    const selected = refreshSelection ? new Set<number>() : new Set(picked.value);
+    for (const book of data.items) {
+      if (!bookHasFormat(book)) selected.add(book.id);
+    }
+    picked.value = selected;
+    if (refreshSelection) {
+      moveIds.value = [];
+      if (dialog.value === "move") dialog.value = "";
+    }
+  } catch (err) {
+    if (request !== listRequest || store.value !== wanted) return;
+    message.value = err instanceof ApiError ? err.message : "查询失败";
+    error.value = true;
+  } finally {
+    if (request === listRequest) listLoading.value = false;
   }
 }
 
@@ -700,10 +720,12 @@ function clearPicked() {
 }
 
 async function selectResults() {
-  const data = await api<{ ids: number[]; total: number }>(`/api/books/ids?${queryParams()}`);
-  picked.value = new Set(data.ids);
-  message.value = `已选当前结果 ${data.total} 本`;
-  error.value = false;
+  await act(async () => {
+    const data = await api<{ ids: number[]; total: number }>(`/api/books/ids?${queryParams()}`);
+    picked.value = new Set(data.ids);
+    message.value = `已选当前结果 ${data.total} 本`;
+    error.value = false;
+  });
 }
 
 function askReplace() {
@@ -1219,12 +1241,16 @@ async function scan() {
 }
 
 async function act(fn: () => Promise<unknown>) {
+  if (busy.value) return;
+  busy.value = true;
   error.value = false;
   try {
     await fn();
   } catch (err) {
     message.value = err instanceof ApiError ? err.message : "操作失败";
     error.value = true;
+  } finally {
+    busy.value = false;
   }
 }
 

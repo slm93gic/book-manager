@@ -455,7 +455,9 @@ def library_status(db: Database) -> dict:
             "SELECT COUNT(*) AS n FROM folders WHERE missing=0 AND is_book=0"
         ).fetchone()["n"]
     readable = bool(root) and __import__("os").path.isdir(root)
-    return {
+    from .ai import read_ai_config
+
+    status = {
         "library_root": config["library_root"],
         "extensions": config["extensions"],
         "excludes": config["excludes"],
@@ -480,6 +482,8 @@ def library_status(db: Database) -> dict:
         "writable": readable and writable_dir(root),
         "root_display": display_path(root) if root else "",
     }
+    status.update(read_ai_config(db))
+    return status
 
 
 def _put_setting(conn, key: str, value: str) -> None:
@@ -506,7 +510,51 @@ def _container_dir(explicit: str, fallback: str, label: str) -> str:
     raise ValueError(f"容器里找不到{label}目录 {fallback}，请确认已经挂载")
 
 
+def _save_local_settings(conn, payload: dict) -> None:
+    """保存不依赖 NAS 连通的本地配置（扫描项、AI 等）。"""
+    for key, field in (
+        ("extensions", "extensions"),
+        ("excludes", "excludes"),
+        ("includes", "includes"),
+        ("inbox", "inbox"),
+    ):
+        if field in payload:
+            values = payload[field]
+            if isinstance(values, str):
+                values = [line.strip() for line in values.splitlines() if line.strip()]
+            conn.execute(
+                "INSERT INTO settings(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                (key, json.dumps(list(values), ensure_ascii=False)),
+            )
+    if "concurrency" in payload:
+        conn.execute(
+            "INSERT INTO settings(key, value) VALUES('concurrency', ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            (str(max(1, min(16, int(payload["concurrency"])))),),
+        )
+    if "batch_threshold" in payload:
+        conn.execute(
+            "INSERT INTO settings(key, value) VALUES('batch_threshold', ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            (str(max(1, int(payload["batch_threshold"]))),),
+        )
+    if "ai_base_url" in payload:
+        base = str(payload.get("ai_base_url") or "").strip().rstrip("/") or "https://api.openai.com/v1"
+        _put_setting(conn, "ai_base_url", base)
+    if "ai_model" in payload:
+        model = str(payload.get("ai_model") or "").strip() or "gpt-4o-mini"
+        _put_setting(conn, "ai_model", model)
+    if "ai_api_key" in payload:
+        from .ai import sanitize_api_key
+
+        key = sanitize_api_key(payload.get("ai_api_key"))
+        if key:
+            _put_setting(conn, "ai_api_key", key)
+
+
 def save_settings(db: Database, payload: dict) -> dict:
+    # AI / 扫描配置先落库，避免 NAS 暂连不上时整单保存失败导致“配置没生效”
+    with db.transaction() as conn:
+        _save_local_settings(conn, payload)
+
     previous = db.setting("library_root")
     previous_classify = db.setting("classify_root")
     previous_share = db.setting("classify_share")
@@ -619,30 +667,6 @@ def save_settings(db: Database, payload: dict) -> dict:
                 _put_setting(conn, "smb_username", "")
                 _put_setting(conn, "smb_password", "")
                 _put_setting(conn, "classify_path", "")
-        for key, field in (
-            ("extensions", "extensions"),
-            ("excludes", "excludes"),
-            ("includes", "includes"),
-            ("inbox", "inbox"),
-        ):
-            if field in payload:
-                values = payload[field]
-                if isinstance(values, str):
-                    values = [line.strip() for line in values.splitlines() if line.strip()]
-                conn.execute(
-                    "INSERT INTO settings(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-                    (key, json.dumps(list(values), ensure_ascii=False)),
-                )
-        if "concurrency" in payload:
-            conn.execute(
-                "INSERT INTO settings(key, value) VALUES('concurrency', ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-                (str(max(1, min(16, int(payload["concurrency"])))),),
-            )
-        if "batch_threshold" in payload:
-            conn.execute(
-                "INSERT INTO settings(key, value) VALUES('batch_threshold', ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-                (str(max(1, int(payload["batch_threshold"]))),),
-            )
     return library_status(db)
 
 
@@ -2044,7 +2068,60 @@ def _rename_marked_book(db: Database, book_id: int, suggest_title) -> dict:
     return {"changed": changed, "fields": fields}
 
 
+def rename_book_filename(db: Database, book_id: int, new_stem: str) -> dict:
+    """只改主格式电子书文件名（及文件级图书的 relative_path），不改所在文件夹。"""
+    stem = (new_stem or "").strip()
+    if not stem:
+        raise ValueError("文件名不能为空")
+    if "/" in stem or "\\" in stem:
+        raise ValueError("文件名不能包含路径")
+    err = name_error(stem)
+    if err:
+        raise ValueError(err)
+    ensure_connected(db)
+    with db.transaction() as conn:
+        book = conn.execute("SELECT * FROM books WHERE id=? AND missing=0", (book_id,)).fetchone()
+        if not book:
+            raise ValueError("图书不存在或已缺失")
+        primary = _primary_file(conn, book_id)
+        if not primary:
+            raise ValueError("没有可改名的电子书文件")
+        old_rel = primary["relative_path"]
+        old_name = leaf_name(old_rel)
+        ext = os.path.splitext(old_name)[1]
+        if not ext and primary["ext"]:
+            ext = primary["ext"] if str(primary["ext"]).startswith(".") else f".{primary['ext']}"
+        new_name = f"{stem}{ext}"
+        if new_name == old_name:
+            return {"renamed": False, "filename": old_name, "relative_path": old_rel}
+        if name_error(new_name):
+            raise ValueError(name_error(new_name))
+        parent = parent_rel(old_rel) or ""
+        new_file_rel = join_rel(parent, new_name) if parent is not None else new_name
+        old_abs = _place(db, old_rel)
+        new_abs = _place(db, new_file_rel)
+        if not os.path.isfile(old_abs):
+            raise ValueError("源文件不存在")
+        if os.path.exists(new_abs):
+            raise ValueError("同名文件已存在")
+        os.rename(old_abs, new_abs)
+        conn.execute(
+            "UPDATE book_files SET relative_path=? WHERE book_id=? AND relative_path=?",
+            (new_file_rel, book_id, old_rel),
+        )
+        book_rel = book["relative_path"]
+        file_level = os.path.splitext(book_rel)[1].lower() in FORMAT_RANK
+        if file_level and book_rel == old_rel:
+            conn.execute(
+                "UPDATE books SET relative_path=? WHERE id=?",
+                (new_file_rel, book_id),
+            )
+        refresh_fts(conn, book_id)
+    return {"renamed": True, "filename": new_name, "relative_path": new_file_rel}
+
+
 def update_book(db: Database, book_id: int, payload: dict) -> dict:
+    filename = payload.get("filename")
     with db.transaction() as conn:
         row = conn.execute("SELECT * FROM books WHERE id=?", (book_id,)).fetchone()
         if not row:
@@ -2101,6 +2178,20 @@ def update_book(db: Database, book_id: int, payload: dict) -> dict:
         if report["failed"]:
             result["meta_error"] = report["failed"][0]["error"]
             result["opf_error"] = result["meta_error"]
+    if filename is not None:
+        try:
+            renamed = rename_book_filename(db, book_id, str(filename))
+            result["file_renamed"] = renamed.get("renamed", False)
+            result["filename"] = renamed.get("filename")
+            if renamed.get("renamed"):
+                result = get_book(db, book_id)
+                result["file_renamed"] = True
+                result["filename"] = renamed.get("filename")
+                if changed:
+                    result["meta_written"] = True
+                    result["meta_fields"] = list(changed)
+        except (OSError, ValueError) as exc:
+            result["file_rename_error"] = str(exc)
     return result
 
 

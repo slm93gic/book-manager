@@ -6,11 +6,12 @@
     </header>
     <div class="dup-delete-bar">
       <span class="dup-selected">已选 <strong>{{ picked.size }}</strong> 本</span>
-      <button class="danger" :disabled="!picked.size" @click="removeBooks">删除所选</button>
+      <button class="danger" :disabled="blocked || !picked.size" @click="removeBooks">{{ busy ? "处理中…" : "删除所选" }}</button>
     </div>
     <p v-if="message" class="notice" :class="{ error }">{{ message }}</p>
-    <Pager v-if="groupCount" top :page="page" :total="groupCount" :page-size="pageSize" unit="组" @change="load" />
-    <p v-if="!groupCount" class="empty">没有重复图书。</p>
+    <p v-if="listLoading || busy" class="dup-loading"><span class="btn-spinner dark" aria-hidden="true"></span>{{ listLoading ? "加载中…" : "操作进行中…" }}</p>
+    <Pager v-if="groupCount" top :page="page" :total="groupCount" :page-size="pageSize" unit="组" :disabled="blocked" @change="load" />
+    <p v-if="!groupCount && !listLoading" class="empty">没有重复图书。</p>
     <article v-for="group in groups" :key="group.label + group.books[0].id" class="panel dup-group">
       <div class="dup-head">
         <div class="dup-title">
@@ -19,8 +20,8 @@
         </div>
         <div class="dup-actions">
           <span class="dup-picked">已选 {{ groupPicked(group) }} 本</span>
-          <button class="danger" :disabled="!groupPicked(group)" @click="removeGroup(group)">删除所选</button>
-          <button class="ghost" @click="ignoreGroup(group)">忽视</button>
+          <button class="danger" :disabled="blocked || !groupPicked(group)" @click="removeGroup(group)">删除所选</button>
+          <button class="ghost" :disabled="blocked" @click="ignoreGroup(group)">忽视</button>
         </div>
       </div>
       <div class="dup-cards">
@@ -54,7 +55,7 @@
         </article>
       </div>
     </article>
-    <Pager v-if="groupCount" :page="page" :total="groupCount" :page-size="pageSize" unit="组" @change="load" />
+    <Pager v-if="groupCount" :page="page" :total="groupCount" :page-size="pageSize" unit="组" :disabled="blocked" @change="load" />
     <BookDrawer :book-id="detailId" :store="store" @close="detailId = null" @saved="load" />
   </section>
 </template>
@@ -78,6 +79,9 @@ const hiddenCovers = reactive<Record<number, boolean>>({});
 const detailId = ref<number | null>(null);
 const message = ref("");
 const error = ref(false);
+const listLoading = ref(false);
+const busy = ref(false);
+const blocked = computed(() => listLoading.value || busy.value);
 
 interface DuplicateBook {
   id: number;
@@ -177,52 +181,69 @@ function toggle(id: number) {
 
 async function load(next = page.value) {
   const wanted = Math.max(1, next);
-  const data = await api<{ groups: typeof groups.value; group_count: number; book_count: number; page: number }>(
-    `/api/books/duplicates?store=${store.value}&page=${wanted}&page_size=${pageSize}`,
-  );
-  const pages = Math.max(1, Math.ceil(data.group_count / pageSize));
-  if (wanted > pages) {
-    await load(pages);
-    return;
+  listLoading.value = true;
+  try {
+    const data = await api<{ groups: typeof groups.value; group_count: number; book_count: number; page: number }>(
+      `/api/books/duplicates?store=${store.value}&page=${wanted}&page_size=${pageSize}`,
+    );
+    const pages = Math.max(1, Math.ceil(data.group_count / pageSize));
+    if (wanted > pages) {
+      await load(pages);
+      return;
+    }
+    groups.value = data.groups.map((group) => ({
+      ...group,
+      books: [...group.books].sort(bySize),
+    }));
+    groupCount.value = data.group_count;
+    bookCount.value = data.book_count;
+    page.value = data.page || wanted;
+    selectDefaultCopies(groups.value);
+    groups.value = groups.value.map((group) => ({
+      ...group,
+      books: [
+        ...group.books.filter((book) => !picked.value.has(book.id)),
+        ...group.books.filter((book) => picked.value.has(book.id)),
+      ],
+    }));
+  } catch (err) {
+    message.value = err instanceof ApiError ? err.message : "加载失败";
+    error.value = true;
+  } finally {
+    listLoading.value = false;
   }
-  groups.value = data.groups.map((group) => ({
-    ...group,
-    books: [...group.books].sort(bySize),
-  }));
-  groupCount.value = data.group_count;
-  bookCount.value = data.book_count;
-  page.value = data.page || wanted;
-  selectDefaultCopies(groups.value);
-  groups.value = groups.value.map((group) => ({
-    ...group,
-    books: [
-      ...group.books.filter((book) => !picked.value.has(book.id)),
-      ...group.books.filter((book) => picked.value.has(book.id)),
-    ],
-  }));
+}
+
+async function runBusy(fn: () => Promise<void>) {
+  if (busy.value) return;
+  busy.value = true;
+  error.value = false;
+  try {
+    await fn();
+  } catch (err) {
+    message.value = err instanceof ApiError ? err.message : "操作失败";
+    error.value = true;
+  } finally {
+    busy.value = false;
+  }
 }
 
 async function ignoreGroup(group: { label: string; books: DuplicateBook[] }) {
-  error.value = false;
-  try {
+  await runBusy(async () => {
     await api(`/api/books/duplicates/ignore?store=${store.value}`, {
       method: "POST",
       body: JSON.stringify({ book_ids: group.books.map((book) => book.id) }),
     });
     message.value = "已忽视这一组";
     picked.value = new Set([...picked.value].filter((id) => !group.books.some((book) => book.id === id)));
-  } catch (err) {
-    message.value = err instanceof ApiError ? err.message : "忽视失败";
-    error.value = true;
-  }
-  await load();
+    await load();
+  });
 }
 
 async function removeGroup(group: { books: DuplicateBook[] }) {
   const ids = group.books.map((book) => book.id).filter((id) => picked.value.has(id));
   if (!ids.length) return;
-  error.value = false;
-  try {
+  await runBusy(async () => {
     const job = await api<{ id: number }>(`/api/books/delete?store=${store.value}`, {
       method: "POST",
       body: JSON.stringify({ book_ids: ids }),
@@ -231,18 +252,14 @@ async function removeGroup(group: { books: DuplicateBook[] }) {
     message.value = done.message || done.status;
     error.value = done.status === "failed";
     picked.value = new Set([...picked.value].filter((id) => !ids.includes(id)));
-  } catch (err) {
-    message.value = err instanceof ApiError ? err.message : "删除失败";
-    error.value = true;
-  }
-  await load();
+    await load();
+  });
 }
 
 async function removeBooks() {
   const ids = [...picked.value];
   if (!ids.length) return;
-  error.value = false;
-  try {
+  await runBusy(async () => {
     const job = await api<{ id: number }>(`/api/books/delete?store=${store.value}`, {
       method: "POST",
       body: JSON.stringify({ book_ids: ids }),
@@ -251,11 +268,8 @@ async function removeBooks() {
     message.value = done.message || done.status;
     error.value = done.status === "failed";
     picked.value = new Set();
-  } catch (err) {
-    message.value = err instanceof ApiError ? err.message : "删除失败";
-    error.value = true;
-  }
-  await load();
+    await load();
+  });
 }
 
 watch(organized, () => {
