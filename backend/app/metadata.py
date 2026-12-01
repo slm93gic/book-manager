@@ -578,16 +578,16 @@ def parse_epub(path: str) -> dict | None:
 
 
 def write_epub_fields(path: str, fields: dict) -> None:
-    """更新 EPUB 包内 content.opf 的书目字段，不改章节正文。"""
+    """更新 EPUB 包内 OPF 的书目字段，不改章节正文。"""
     temporary = path + ".bm-tmp"
     try:
         with zipfile.ZipFile(path, "r") as src:
             opf_name = _epub_opf_name(src)
             if not opf_name:
-                raise OSError("EPUB 缺少 content.opf")
+                raise OSError("EPUB 内找不到可写的 OPF 元数据文件")
             try:
                 root = ElementTree.fromstring(src.read(opf_name))
-            except ElementTree.ParseError as exc:
+            except (ElementTree.ParseError, KeyError) as exc:
                 raise OSError(f"无法解析 EPUB 元数据：{exc}") from exc
             meta = next((el for el in root.iter() if _local(el.tag) == "metadata"), None)
             if meta is None:
@@ -613,21 +613,71 @@ def write_epub_fields(path: str, fields: dict) -> None:
                 pass
 
 
+def _zip_name_map(zf: zipfile.ZipFile) -> dict[str, str]:
+    """小写路径 -> zip 内真实成员名，兼容大小写不一致的 EPUB。"""
+    mapping: dict[str, str] = {}
+    for name in zf.namelist():
+        key = name.replace("\\", "/").lstrip("./").lower()
+        mapping.setdefault(key, name)
+    return mapping
+
+
+def _zip_lookup(names: dict[str, str], logical: str) -> str | None:
+    from urllib.parse import unquote
+
+    key = unquote((logical or "").replace("\\", "/").lstrip("./")).lower()
+    if not key:
+        return None
+    return names.get(key)
+
+
 def _epub_opf_name(zf: zipfile.ZipFile) -> str | None:
-    try:
-        container = zf.read("META-INF/container.xml")
-    except KeyError:
-        return None
-    try:
-        root = ElementTree.fromstring(container)
-    except ElementTree.ParseError:
-        return None
-    for el in root.iter():
-        if _local(el.tag) == "rootfile":
-            full = el.attrib.get("full-path")
-            if full:
-                return full
-    return None
+    """定位包内 OPF：先看 container.xml，再按常见名/扫描 .opf 兜底。"""
+    names = _zip_name_map(zf)
+    container_name = _zip_lookup(names, "META-INF/container.xml")
+    if container_name:
+        try:
+            root = ElementTree.fromstring(zf.read(container_name))
+        except (ElementTree.ParseError, KeyError):
+            root = None
+        if root is not None:
+            for el in root.iter():
+                if _local(el.tag) != "rootfile":
+                    continue
+                full = ""
+                for attr, value in el.attrib.items():
+                    if _local(attr).lower() in {"full-path", "fullpath"}:
+                        full = value or ""
+                        break
+                if not full and "full-path" in el.attrib:
+                    full = el.attrib.get("full-path") or ""
+                actual = _zip_lookup(names, full)
+                if actual:
+                    return actual
+
+    scored: list[tuple[int, str]] = []
+    for lower, actual in names.items():
+        if not lower.endswith(".opf") or lower.endswith("/"):
+            continue
+        base = lower.rsplit("/", 1)[-1]
+        if base == "content.opf":
+            score = 0
+        elif base == "package.opf":
+            score = 1
+        elif "content" in base:
+            score = 2
+        else:
+            score = 3
+        scored.append((score, actual))
+    scored.sort(key=lambda item: (item[0], item[1].lower()))
+    for _, actual in scored:
+        try:
+            root = ElementTree.fromstring(zf.read(actual))
+        except (ElementTree.ParseError, KeyError, OSError):
+            continue
+        if _local(root.tag) == "package" or any(_local(el.tag) == "metadata" for el in root.iter()):
+            return actual
+    return scored[0][1] if scored else None
 
 
 def parse_pdf(path: str) -> dict | None:

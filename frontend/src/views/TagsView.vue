@@ -1,7 +1,8 @@
 <template>
-  <section class="page">
+  <section class="page list-host" :aria-busy="loading">
     <h1>标签</h1>
     <p class="muted">重命名和合并会锁定相关图书的标签，并写回各自主格式文件，避免下次扫描覆盖。未涉及的图书和其他格式不改。</p>
+    <ListLoading :show="loading" />
     <table class="plain panel">
       <thead><tr><th>标签</th><th>数量</th><th></th></tr></thead>
       <tbody>
@@ -9,26 +10,36 @@
           <td>{{ tag.name }}</td>
           <td>{{ tag.count }}</td>
           <td class="row">
-            <button class="ghost" @click="rename(tag)">重命名</button>
-            <button class="ghost" @click="merge(tag)">合并到…</button>
-            <button class="primary" @click="draft(tag)">生成规则草稿</button>
+            <button class="ghost" :disabled="loading" @click="rename(tag)">重命名</button>
+            <button class="ghost" :disabled="loading" @click="merge(tag)">合并到…</button>
+            <button class="primary" :disabled="loading" @click="draft(tag)">生成规则草稿</button>
           </td>
         </tr>
       </tbody>
     </table>
+    <p v-if="!loading && !tags.length" class="empty">没有标签。</p>
     <p v-if="message">{{ message }}</p>
   </section>
 </template>
 
 <script setup lang="ts">
 import { onMounted, ref } from "vue";
+import ListLoading from "../components/ListLoading.vue";
 import { api, ApiError } from "../api";
 
 const tags = ref<{ id: number; name: string; count: number }[]>([]);
 const message = ref("");
+const loading = ref(false);
 
 async function load() {
-  tags.value = (await api<{ items: typeof tags.value }>("/api/tags")).items;
+  loading.value = true;
+  try {
+    tags.value = (await api<{ items: typeof tags.value }>("/api/tags")).items;
+  } catch (err) {
+    message.value = err instanceof ApiError ? err.message : "加载失败";
+  } finally {
+    loading.value = false;
+  }
 }
 
 async function rename(tag: { id: number; name: string }) {

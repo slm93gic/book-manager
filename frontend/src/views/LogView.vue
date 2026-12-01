@@ -1,11 +1,12 @@
 <template>
-  <section class="page record-page">
+  <section class="page record-page list-host" :aria-busy="loading">
     <header class="page-head">
       <h1>操作日志</h1>
       <p v-if="items.length" class="stat-line"><strong>{{ items.length }}</strong> 条</p>
     </header>
     <p v-if="message" class="notice" :class="{ error: message.includes('失败') }">{{ message }}</p>
-    <p v-if="ready && !items.length" class="empty">没有操作记录。</p>
+    <ListLoading :show="loading" />
+    <p v-if="!loading && !items.length" class="empty">没有操作记录。</p>
     <article v-for="item in items" :key="item.id" class="panel log-card" :data-undone="item.undone ? '1' : '0'">
       <div class="panel-head">
         <h2>#{{ item.id }} {{ item.summary }}</h2>
@@ -14,8 +15,8 @@
       </div>
       <div class="sheet-body">
       <div class="row">
-        <button class="ghost" @click="open(item.id)">{{ openId === item.id ? "收起明细" : "明细" }}</button>
-        <button class="danger" :disabled="item.undone" @click="undo(item.id)">撤销</button>
+        <button class="ghost" :disabled="loading" @click="open(item.id)">{{ openId === item.id ? "收起明细" : "明细" }}</button>
+        <button class="danger" :disabled="item.undone || loading" @click="undo(item.id)">撤销</button>
       </div>
       <ul v-if="openId === item.id" class="log-detail">
         <li v-for="row in details" :key="row.id" class="log-line">
@@ -33,13 +34,14 @@
 
 <script setup lang="ts">
 import { onMounted, ref } from "vue";
+import ListLoading from "../components/ListLoading.vue";
 import { api, ApiError } from "../api";
 
 const items = ref<any[]>([]);
 const details = ref<any[]>([]);
 const openId = ref<number | null>(null);
 const message = ref("");
-const ready = ref(false);
+const loading = ref(false);
 
 const statusText: Record<string, string> = {
   success: "成功",
@@ -58,8 +60,14 @@ function when(value: string) {
 }
 
 async function load() {
-  items.value = (await api<{ items: any[] }>("/api/operations")).items;
-  ready.value = true;
+  loading.value = true;
+  try {
+    items.value = (await api<{ items: any[] }>("/api/operations")).items;
+  } catch (err) {
+    message.value = err instanceof ApiError ? err.message : "加载失败";
+  } finally {
+    loading.value = false;
+  }
 }
 
 async function showDetails(id: number) {

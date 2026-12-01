@@ -1,17 +1,37 @@
 <template>
-  <section class="page dup-page">
+  <section class="page dup-page list-host" :aria-busy="loading">
     <header class="page-head dup-hero">
-      <h1>{{ organized ? "已整理重复" : "未分类重复" }}</h1>
+      <h1>{{ pageTitle }}</h1>
       <p v-if="groupCount" class="dup-stats"><strong>{{ groupCount }}</strong> 组<span></span><strong>{{ bookCount }}</strong> 本</p>
     </header>
-    <div class="dup-delete-bar">
-      <span class="dup-selected">已选 <strong>{{ picked.size }}</strong> 本</span>
-      <button class="danger" :disabled="!picked.size" @click="removeBooks">删除所选</button>
+    <div class="dup-delete-dock">
+      <div v-if="opProgress" class="dup-delete-progress" data-status="running">
+        <div class="job-meter">
+          <span>{{ opProgress.label }} {{ opProgress.done }} / {{ opProgress.total }}</span>
+          <div
+            class="job-track"
+            role="progressbar"
+            :aria-valuenow="opPercent"
+            aria-valuemin="0"
+            aria-valuemax="100"
+          >
+            <div class="job-fill" :style="{ width: `${opPercent}%` }"></div>
+          </div>
+        </div>
+        <p class="muted">已删除 {{ opProgress.deleted }} · 失败 {{ opProgress.failed }}</p>
+      </div>
+      <div class="dup-delete-bar">
+        <span class="dup-selected">已选 <strong>{{ picked.size }}</strong> 本</span>
+        <button class="danger" :disabled="!picked.size || !!opProgress || loading" @click="removeBooks">
+          {{ opProgress ? "删除中…" : "删除所选" }}
+        </button>
+      </div>
     </div>
     <p v-if="message" class="notice" :class="{ error }">{{ message }}</p>
-    <Pager v-if="groupCount" top :page="page" :total="groupCount" :page-size="pageSize" unit="组" @change="load" />
-    <p v-if="!groupCount" class="empty">没有重复图书。</p>
-    <article v-for="group in groups" :key="group.label + group.books[0].id" class="panel dup-group">
+    <ListLoading :show="loading" />
+    <Pager v-if="groupCount" top :page="page" :total="groupCount" :page-size="pageSize" unit="组" :disabled="loading" @change="load" />
+    <p v-if="!loading && !groupCount" class="empty">没有重复图书。</p>
+    <article v-for="group in groups" :key="group.signature || group.label + pickKey(group.books[0])" class="panel dup-group">
       <div class="dup-head">
         <div class="dup-title">
           <h2>{{ group.label }}</h2>
@@ -19,26 +39,33 @@
         </div>
         <div class="dup-actions">
           <span class="dup-picked">已选 {{ groupPicked(group) }} 本</span>
-          <button class="danger" :disabled="!groupPicked(group)" @click="removeGroup(group)">删除所选</button>
-          <button class="ghost" @click="ignoreGroup(group)">忽视</button>
+          <button class="danger" :disabled="!groupPicked(group) || !!opProgress || loading" @click="removeGroup(group)">删除所选</button>
+          <button class="ghost" :disabled="loading || !!opProgress" @click="ignoreGroup(group)">忽视</button>
         </div>
       </div>
       <div class="dup-cards">
-        <article v-for="book in group.books" :key="book.id" class="dup-card" :class="{ picked: picked.has(book.id), pending: !bookHasFormat(book) }" @click="toggle(book.id)">
-          <input type="checkbox" :checked="picked.has(book.id)" @click.stop @change="toggle(book.id)" />
+        <article
+          v-for="book in group.books"
+          :key="pickKey(book)"
+          class="dup-card"
+          :class="{ picked: picked.has(pickKey(book)), pending: !bookHasFormat(book) }"
+          @click="toggle(book)"
+        >
+          <input type="checkbox" :checked="picked.has(pickKey(book))" @click.stop @change="toggle(book)" />
           <img
             class="cover"
-            :class="{ placeholder: hiddenCovers[book.id] }"
-            :src="hiddenCovers[book.id] ? defaultCover : coverUrl(book.id, store)"
+            :class="{ placeholder: hiddenCovers[pickKey(book)] }"
+            :src="hiddenCovers[pickKey(book)] ? defaultCover : coverUrl(book.id, bookStore(book))"
             alt=""
             draggable="false"
             loading="lazy"
-            @error="coverFallback($event, () => (hiddenCovers[book.id] = true))"
+            @error="coverFallback($event, () => (hiddenCovers[pickKey(book)] = true))"
           />
           <span class="dup-meta">
             <span class="dup-name">
-              <button class="book-title" :title="book.title || '未命名'" @click.stop="detailId = book.id">{{ book.title || "未命名" }}</button>
-              <span v-if="!picked.has(book.id)" class="dup-keep">保留</span>
+              <button class="book-title" :title="book.title || '未命名'" @click.stop="openDetail(book)">{{ book.title || "未命名" }}</button>
+              <span v-if="combined" class="dup-store" :data-store="bookStore(book)">{{ storeLabel(book) }}</span>
+              <span v-if="!picked.has(pickKey(book))" class="dup-keep">保留</span>
               <span v-if="isLargest(group, book)" class="dup-max">最大</span>
             </span>
             <span v-if="seriesLabel(book)" class="dup-series">{{ seriesLabel(book) }}</span>
@@ -54,33 +81,54 @@
         </article>
       </div>
     </article>
-    <Pager v-if="groupCount" :page="page" :total="groupCount" :page-size="pageSize" unit="组" @change="load" />
-    <BookDrawer :book-id="detailId" :store="store" @close="detailId = null" @saved="load" />
+    <Pager v-if="groupCount" :page="page" :total="groupCount" :page-size="pageSize" unit="组" :disabled="loading" @change="load" />
+    <BookDrawer :book-id="detailId" :store="detailStore" @close="detailId = null" @saved="load" />
   </section>
 </template>
 
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref, watch } from "vue";
 import BookDrawer from "../components/BookDrawer.vue";
+import ListLoading from "../components/ListLoading.vue";
 import Pager from "../components/Pager.vue";
-import { api, ApiError, coverFallback, coverUrl, defaultCover, waitJob } from "../api";
+import { api, ApiError, coverFallback, coverUrl, defaultCover, type Job } from "../api";
 
-const props = defineProps<{ organized?: boolean }>();
+const props = defineProps<{ organized?: boolean; combined?: boolean }>();
 const organized = computed(() => !!props.organized);
-const store = computed(() => (organized.value ? "shelf" : "library"));
-const groups = ref<{ label: string; count: number; books: DuplicateBook[] }[]>([]);
+const combined = computed(() => !!props.combined);
+const store = computed(() => (combined.value ? "all" : organized.value ? "shelf" : "library"));
+const pageTitle = computed(() =>
+  combined.value ? "全部重复" : organized.value ? "已整理重复" : "未分类重复",
+);
+const groups = ref<{ label: string; count: number; signature?: string; books: DuplicateBook[] }[]>([]);
 const groupCount = ref(0);
 const bookCount = ref(0);
 const page = ref(1);
-const pageSize = 20;
-const picked = ref(new Set<number>());
-const hiddenCovers = reactive<Record<number, boolean>>({});
+const pageSize = 100;
+const picked = ref(new Set<string>());
+const hiddenCovers = reactive<Record<string, boolean>>({});
 const detailId = ref<number | null>(null);
+const detailStore = ref("library");
 const message = ref("");
 const error = ref(false);
+const loading = ref(false);
+type OpProgress = {
+  label: string;
+  done: number;
+  total: number;
+  deleted: number;
+  failed: number;
+};
+const opProgress = ref<OpProgress | null>(null);
+const opPercent = computed(() => {
+  const progress = opProgress.value;
+  if (!progress || !progress.total) return 0;
+  return Math.max(0, Math.min(100, Math.round((progress.done / progress.total) * 100)));
+});
 
 interface DuplicateBook {
   id: number;
+  store?: string;
   title: string;
   authors_text: string;
   primary_format: string;
@@ -89,6 +137,55 @@ interface DuplicateBook {
   relative_path: string;
   series?: string;
   series_index?: string;
+}
+
+function bookStore(book: DuplicateBook) {
+  if (book.store === "shelf") return "shelf";
+  if (book.store === "library") return "library";
+  return store.value === "shelf" ? "shelf" : "library";
+}
+
+function pickKey(book: DuplicateBook) {
+  return `${bookStore(book)}:${book.id}`;
+}
+
+function storeLabel(book: DuplicateBook) {
+  return bookStore(book) === "shelf" ? "已整理" : "未分类";
+}
+
+function openDetail(book: DuplicateBook) {
+  detailStore.value = bookStore(book);
+  detailId.value = book.id;
+}
+
+async function waitDeleteProgress(
+  jobId: number,
+  totalHint: number,
+  base = { done: 0, deleted: 0, failed: 0, total: totalHint },
+) {
+  const total = Math.max(1, base.total || totalHint);
+  opProgress.value = {
+    label: "删除",
+    done: base.done,
+    total,
+    deleted: base.deleted,
+    failed: base.failed,
+  };
+  while (true) {
+    const job = await api<Job>(`/api/jobs/${jobId}`);
+    const progress = job.progress || {};
+    const jobTotal = Math.max(1, Number(progress.total || totalHint) || 1);
+    const jobDone = Math.min(jobTotal, Number(progress.done || 0) || 0);
+    opProgress.value = {
+      label: "删除",
+      done: Math.min(total, base.done + jobDone),
+      total,
+      deleted: base.deleted + (Number(progress.deleted || 0) || 0),
+      failed: base.failed + (Number(progress.failed || 0) || 0),
+    };
+    if (["completed", "failed", "cancelled", "interrupted"].includes(job.status)) return job;
+    await new Promise((resolve) => setTimeout(resolve, 400));
+  }
 }
 
 function bookFormats(book: DuplicateBook) {
@@ -127,12 +224,12 @@ function formatSize(size: number | null | undefined) {
 }
 
 function bySize(a: DuplicateBook, b: DuplicateBook) {
-  return (b.size || 0) - (a.size || 0) || a.id - b.id;
+  return (b.size || 0) - (a.size || 0) || pickKey(a).localeCompare(pickKey(b));
 }
 
 function isLargest(group: { books: DuplicateBook[] }, book: DuplicateBook) {
   const largest = [...group.books].sort(bySize)[0];
-  return largest?.id === book.id;
+  return largest ? pickKey(largest) === pickKey(book) : false;
 }
 
 function bookFormat(book: DuplicateBook) {
@@ -140,10 +237,10 @@ function bookFormat(book: DuplicateBook) {
 }
 
 function selectDefaultCopies(list: { books: DuplicateBook[] }[]) {
-  const next = new Set<number>();
+  const next = new Set<string>();
   for (const group of list) {
     if (group.books.every((book) => !bookHasFormat(book))) {
-      for (const book of group.books) next.add(book.id);
+      for (const book of group.books) next.add(pickKey(book));
       continue;
     }
     const ranked = [...group.books].sort((a, b) => {
@@ -158,24 +255,67 @@ function selectDefaultCopies(list: { books: DuplicateBook[] }[]) {
     });
     const keep = ranked[0];
     for (const book of group.books) {
-      if (book.id !== keep?.id) next.add(book.id);
+      if (!keep || pickKey(book) !== pickKey(keep)) next.add(pickKey(book));
     }
   }
   picked.value = next;
 }
 
 function groupPicked(group: { books: DuplicateBook[] }) {
-  return group.books.filter((book) => picked.value.has(book.id)).length;
+  return group.books.filter((book) => picked.value.has(pickKey(book))).length;
 }
 
-function toggle(id: number) {
+function toggle(book: DuplicateBook) {
+  const key = pickKey(book);
   const next = new Set(picked.value);
-  if (next.has(id)) next.delete(id);
-  else next.add(id);
+  if (next.has(key)) next.delete(key);
+  else next.add(key);
   picked.value = next;
 }
 
+function splitPicked(books: DuplicateBook[]) {
+  const library: number[] = [];
+  const shelf: number[] = [];
+  for (const book of books) {
+    if (!picked.value.has(pickKey(book))) continue;
+    if (bookStore(book) === "shelf") shelf.push(book.id);
+    else library.push(book.id);
+  }
+  return { library, shelf };
+}
+
+async function deleteByStores(targets: { library: number[]; shelf: number[] }) {
+  const total = targets.library.length + targets.shelf.length;
+  if (!total) return { message: "", failed: false };
+  let done = 0;
+  let deleted = 0;
+  let failed = 0;
+  let last: Job | null = null;
+  for (const [selected, ids] of [
+    ["library", targets.library],
+    ["shelf", targets.shelf],
+  ] as const) {
+    if (!ids.length) continue;
+    const job = await api<{ id: number }>(`/api/books/delete?store=${selected}`, {
+      method: "POST",
+      body: JSON.stringify({ book_ids: ids }),
+    });
+    last = await waitDeleteProgress(job.id, ids.length, { done, deleted, failed, total });
+    const progress = last.progress || {};
+    done += Math.max(ids.length, Number(progress.done || 0) || 0);
+    deleted += Number(progress.deleted || 0) || 0;
+    failed += Number(progress.failed || 0) || 0;
+    if (last.status === "failed") break;
+  }
+  return {
+    message: last?.message || last?.status || "",
+    failed: last?.status === "failed" || failed > 0,
+  };
+}
+
 async function load(next = page.value) {
+  loading.value = true;
+  error.value = false;
   const wanted = Math.max(1, next);
   try {
     const data = await api<{ groups: typeof groups.value; group_count: number; book_count: number; page: number }>(
@@ -188,7 +328,10 @@ async function load(next = page.value) {
     }
     groups.value = data.groups.map((group) => ({
       ...group,
-      books: [...group.books].sort(bySize),
+      books: group.books.map((book) => ({
+        ...book,
+        store: book.store || (store.value === "shelf" ? "shelf" : "library"),
+      })).sort(bySize),
     }));
     groupCount.value = data.group_count;
     bookCount.value = data.book_count;
@@ -197,13 +340,15 @@ async function load(next = page.value) {
     groups.value = groups.value.map((group) => ({
       ...group,
       books: [
-        ...group.books.filter((book) => !picked.value.has(book.id)),
-        ...group.books.filter((book) => picked.value.has(book.id)),
+        ...group.books.filter((book) => !picked.value.has(pickKey(book))),
+        ...group.books.filter((book) => picked.value.has(pickKey(book))),
       ],
     }));
   } catch (err) {
     message.value = err instanceof ApiError ? err.message : "加载失败";
     error.value = true;
+  } finally {
+    loading.value = false;
   }
 }
 
@@ -219,49 +364,58 @@ async function runBusy(fn: () => Promise<void>) {
 
 async function ignoreGroup(group: { label: string; books: DuplicateBook[] }) {
   await runBusy(async () => {
+    const body = combined.value
+      ? { books: group.books.map((book) => ({ id: book.id, store: bookStore(book) })) }
+      : { book_ids: group.books.map((book) => book.id) };
     await api(`/api/books/duplicates/ignore?store=${store.value}`, {
       method: "POST",
-      body: JSON.stringify({ book_ids: group.books.map((book) => book.id) }),
+      body: JSON.stringify(body),
     });
     message.value = "已忽视这一组";
-    picked.value = new Set([...picked.value].filter((id) => !group.books.some((book) => book.id === id)));
+    const keys = new Set(group.books.map((book) => pickKey(book)));
+    picked.value = new Set([...picked.value].filter((key) => !keys.has(key)));
     await load();
   });
 }
 
 async function removeGroup(group: { books: DuplicateBook[] }) {
-  const ids = group.books.map((book) => book.id).filter((id) => picked.value.has(id));
-  if (!ids.length) return;
+  const targets = splitPicked(group.books);
+  if (!(targets.library.length + targets.shelf.length) || opProgress.value) return;
   await runBusy(async () => {
-    const job = await api<{ id: number }>(`/api/books/delete?store=${store.value}`, {
-      method: "POST",
-      body: JSON.stringify({ book_ids: ids }),
-    });
-    const done = await waitJob(job.id);
-    message.value = done.message || done.status;
-    error.value = done.status === "failed";
-    picked.value = new Set([...picked.value].filter((id) => !ids.includes(id)));
-    await load();
+    try {
+      const done = await deleteByStores(targets);
+      message.value = done.message;
+      error.value = done.failed;
+      const keys = new Set(
+        group.books.filter((book) => picked.value.has(pickKey(book))).map((book) => pickKey(book)),
+      );
+      picked.value = new Set([...picked.value].filter((key) => !keys.has(key)));
+      await load();
+    } finally {
+      opProgress.value = null;
+    }
   });
 }
 
 async function removeBooks() {
-  const ids = [...picked.value];
-  if (!ids.length) return;
+  if (!picked.value.size || opProgress.value) return;
+  const selected = groups.value.flatMap((group) => group.books).filter((book) => picked.value.has(pickKey(book)));
+  const targets = splitPicked(selected);
+  if (!(targets.library.length + targets.shelf.length)) return;
   await runBusy(async () => {
-    const job = await api<{ id: number }>(`/api/books/delete?store=${store.value}`, {
-      method: "POST",
-      body: JSON.stringify({ book_ids: ids }),
-    });
-    const done = await waitJob(job.id);
-    message.value = done.message || done.status;
-    error.value = done.status === "failed";
-    picked.value = new Set();
-    await load();
+    try {
+      const done = await deleteByStores(targets);
+      message.value = done.message;
+      error.value = done.failed;
+      picked.value = new Set();
+      await load();
+    } finally {
+      opProgress.value = null;
+    }
   });
 }
 
-watch(organized, () => {
+watch([organized, combined], () => {
   picked.value = new Set();
   message.value = "";
   page.value = 1;

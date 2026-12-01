@@ -1238,8 +1238,7 @@ def _norm_isbn(value: str) -> str:
     return "".join(ch for ch in (value or "").upper() if ch.isalnum())
 
 
-def list_duplicates(db: Database, page: int | None = None, page_size: int | None = None) -> dict:
-    """书名相同，或 ISBN 相同，合成一组。丛书序号或上下册不同的分开。"""
+def _duplicate_source_rows(db: Database, store: str) -> list[dict]:
     with db.transaction() as conn:
         rows = conn.execute(
             """
@@ -1250,6 +1249,33 @@ def list_duplicates(db: Database, page: int | None = None, page_size: int | None
             ORDER BY relative_path COLLATE NOCASE, id
             """
         ).fetchall()
+    return [{**dict(row), "store": store} for row in rows]
+
+
+def _duplicate_ignores(db: Database) -> set[str]:
+    with db.transaction() as conn:
+        return {
+            row["signature"]
+            for row in conn.execute("SELECT signature FROM duplicate_ignores").fetchall()
+        }
+
+
+def _duplicate_signature(members: list[dict], *, prefixed: bool) -> str:
+    if prefixed:
+        return ",".join(
+            f"{row['store']}:{int(row['id'])}"
+            for row in sorted(members, key=lambda item: (str(item["store"]), int(item["id"])))
+        )
+    return ",".join(str(int(row["id"])) for row in sorted(members, key=lambda item: int(item["id"])))
+
+
+def _build_duplicate_groups(
+    rows: list[dict],
+    *,
+    prefixed: bool,
+    ignored: set[str] | None = None,
+    ignored_by_store: dict[str, set[str]] | None = None,
+) -> list[dict]:
     parent = list(range(len(rows)))
 
     def find(index: int) -> int:
@@ -1266,8 +1292,8 @@ def list_duplicates(db: Database, page: int | None = None, page_size: int | None
     seen_title: dict[str, int] = {}
     seen_isbn: dict[str, int] = {}
     for index, row in enumerate(rows):
-        title = _norm_title(row["title"] or "")
-        isbn = _norm_isbn(row["isbn"] or "")
+        title = _norm_title(row.get("title") or "")
+        isbn = _norm_isbn(row.get("isbn") or "")
         if title:
             previous = seen_title.get(title)
             if previous is None:
@@ -1285,23 +1311,26 @@ def list_duplicates(db: Database, page: int | None = None, page_size: int | None
     for index, row in enumerate(rows):
         grouped.setdefault(find(index), []).append(row)
 
-    with db.transaction() as conn:
-        ignored = {
-            row["signature"]
-            for row in conn.execute("SELECT signature FROM duplicate_ignores").fetchall()
-        }
-
+    ignored = ignored or set()
+    ignored_by_store = ignored_by_store or {}
     groups = []
     for members in grouped.values():
         for part_members in _split_distinct_parts(members):
             if len(part_members) < 2:
                 continue
-            signature = ",".join(str(row["id"]) for row in sorted(part_members, key=lambda item: item["id"]))
+            signature = _duplicate_signature(part_members, prefixed=prefixed)
             if signature in ignored:
                 continue
+            if prefixed:
+                stores = {str(row.get("store") or "library") for row in part_members}
+                if len(stores) == 1:
+                    only = next(iter(stores))
+                    plain = _duplicate_signature(part_members, prefixed=False)
+                    if plain in ignored_by_store.get(only, set()):
+                        continue
             titles: list[str] = []
             for row in part_members:
-                title = (row["title"] or row["folder_name"] or "未命名").strip() or "未命名"
+                title = (row.get("title") or row.get("folder_name") or "未命名").strip() or "未命名"
                 if title not in titles:
                     titles.append(title)
             same_title = len({_norm_title(title) for title in titles}) == 1
@@ -1315,6 +1344,10 @@ def list_duplicates(db: Database, page: int | None = None, page_size: int | None
                 }
             )
     groups.sort(key=lambda item: (-item["count"], item["label"].casefold()))
+    return groups
+
+
+def _paginate_duplicate_groups(groups: list[dict], page: int | None, page_size: int | None) -> dict:
     total_groups = len(groups)
     book_count = sum(item["count"] for item in groups)
     if page_size is None:
@@ -1327,15 +1360,6 @@ def list_duplicates(db: Database, page: int | None = None, page_size: int | None
         current = min(max(1, int(page or 1)), pages)
         start = (current - 1) * size
         shown = groups[start : start + size]
-    shown_ids = [int(book["id"]) for group in shown for book in group["books"]]
-    with db.transaction() as conn:
-        formats_map = _formats_for_books(conn, shown_ids)
-    for group in shown:
-        for book in group["books"]:
-            formats = formats_map.get(int(book["id"])) or []
-            if not formats and book.get("primary_format"):
-                formats = [str(book["primary_format"]).lstrip(".").lower()]
-            book["formats"] = formats
     return {
         "groups": shown,
         "group_count": total_groups,
@@ -1343,6 +1367,65 @@ def list_duplicates(db: Database, page: int | None = None, page_size: int | None
         "page": current,
         "page_size": size,
     }
+
+
+def _attach_duplicate_formats(db_by_store: dict[str, Database], groups: list[dict]) -> None:
+    ids_by_store: dict[str, list[int]] = {}
+    for group in groups:
+        for book in group["books"]:
+            store = str(book.get("store") or "library")
+            ids_by_store.setdefault(store, []).append(int(book["id"]))
+    formats_by_store: dict[str, dict[int, list[str]]] = {}
+    for store, book_ids in ids_by_store.items():
+        db = db_by_store.get(store)
+        if not db:
+            formats_by_store[store] = {}
+            continue
+        with db.transaction() as conn:
+            formats_by_store[store] = _formats_for_books(conn, book_ids)
+    for group in groups:
+        for book in group["books"]:
+            store = str(book.get("store") or "library")
+            formats = formats_by_store.get(store, {}).get(int(book["id"])) or []
+            if not formats and book.get("primary_format"):
+                formats = [str(book["primary_format"]).lstrip(".").lower()]
+            book["formats"] = formats
+
+
+def list_duplicates(
+    db: Database,
+    page: int | None = None,
+    page_size: int | None = None,
+    store: str = "library",
+) -> dict:
+    """书名相同，或 ISBN 相同，合成一组。丛书序号或上下册不同的分开。"""
+    selected = "shelf" if store == "shelf" else "library"
+    rows = _duplicate_source_rows(db, selected)
+    groups = _build_duplicate_groups(rows, prefixed=False, ignored=_duplicate_ignores(db))
+    result = _paginate_duplicate_groups(groups, page, page_size)
+    _attach_duplicate_formats({selected: db}, result["groups"])
+    return result
+
+
+def list_duplicates_combined(
+    library: Database,
+    shelf: Database,
+    page: int | None = None,
+    page_size: int | None = None,
+) -> dict:
+    """未分类 + 已整理一起找重复。"""
+    rows = _duplicate_source_rows(library, "library") + _duplicate_source_rows(shelf, "shelf")
+    library_ignored = _duplicate_ignores(library)
+    shelf_ignored = _duplicate_ignores(shelf)
+    groups = _build_duplicate_groups(
+        rows,
+        prefixed=True,
+        ignored=library_ignored,
+        ignored_by_store={"library": library_ignored, "shelf": shelf_ignored},
+    )
+    result = _paginate_duplicate_groups(groups, page, page_size)
+    _attach_duplicate_formats({"library": library, "shelf": shelf}, result["groups"])
+    return result
 
 
 def ignore_duplicate_group(db: Database, book_ids: list[int]) -> dict:
@@ -1356,6 +1439,40 @@ def ignore_duplicate_group(db: Database, book_ids: list[int]) -> dict:
             "INSERT INTO duplicate_ignores(signature, created_at) VALUES (?, ?) ON CONFLICT(signature) DO NOTHING",
             (signature, now()),
         )
+    return {"ok": True, "signature": signature}
+
+
+def ignore_duplicate_group_combined(
+    library: Database,
+    shelf: Database,
+    books: list[dict],
+) -> dict:
+    """跨库忽视：签名带 store，并在单库组里同步写入对应库。"""
+    cleaned: list[dict] = []
+    seen: set[tuple[str, int]] = set()
+    for item in books:
+        store = "shelf" if str(item.get("store") or "") == "shelf" else "library"
+        book_id = int(item.get("id") or 0)
+        if book_id <= 0:
+            continue
+        key = (store, book_id)
+        if key in seen:
+            continue
+        seen.add(key)
+        cleaned.append({"store": store, "id": book_id})
+    if len(cleaned) < 2:
+        raise ValueError("至少选择两本才能忽视")
+    signature = _duplicate_signature(cleaned, prefixed=True)
+    with library.transaction() as conn:
+        conn.execute(
+            "INSERT INTO duplicate_ignores(signature, created_at) VALUES (?, ?) ON CONFLICT(signature) DO NOTHING",
+            (signature, now()),
+        )
+    stores = {item["store"] for item in cleaned}
+    if len(stores) == 1:
+        only = next(iter(stores))
+        target = shelf if only == "shelf" else library
+        ignore_duplicate_group(target, [item["id"] for item in cleaned])
     return {"ok": True, "signature": signature}
 
 
@@ -1676,7 +1793,7 @@ def list_books(db: Database, args: dict) -> dict:
     unpaged = searching or bool(str(args.get("suggest") or "").strip())
     page = max(1, int(args.get("page") or 1))
     page_size = min(1000, max(1, int(args.get("page_size") or 40)))
-    sort = SORTS.get(args.get("sort") or "name", SORTS["name"])
+    sort = SORTS.get(args.get("sort") or "title", SORTS["title"])
     order = "DESC" if str(args.get("order") or "").lower() == "desc" else "ASC"
     use_title_index = bool(args.get("unclassified") or args.get("title_index"))
     with db.transaction() as conn:

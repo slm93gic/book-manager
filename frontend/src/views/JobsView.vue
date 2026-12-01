@@ -1,5 +1,5 @@
 <template>
-  <section class="page record-page">
+  <section class="page record-page list-host" :aria-busy="loading">
     <header class="page-head">
       <h1>任务</h1>
       <p v-if="total" class="stat-line"><strong>{{ total }}</strong> 个</p>
@@ -9,7 +9,7 @@
       <button class="danger" :disabled="loading || busy" @click="clearRecords">{{ busy ? "处理中…" : "清空扫描记录" }}</button>
     </div>
     <p v-if="message" class="notice error">{{ message }}</p>
-    <p v-if="loading" class="page-loading-bar"><span class="btn-spinner dark" aria-hidden="true"></span>加载中…</p>
+    <ListLoading :show="loading" />
     <p v-if="!jobs.length && !loading" class="empty">没有任务。</p>
     <article v-for="job in jobs" :key="job.id" class="panel job-card" :class="{ live: live(job) }">
       <div class="panel-head">
@@ -39,6 +39,7 @@
 
 <script setup lang="ts">
 import { onMounted, ref } from "vue";
+import ListLoading from "../components/ListLoading.vue";
 import Pager from "../components/Pager.vue";
 import { api, ApiError, type Job } from "../api";
 

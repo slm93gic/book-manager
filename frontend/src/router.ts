@@ -15,6 +15,7 @@ const router = createRouter({
     { path: "/classified", component: LibraryView, props: { organized: true } },
     { path: "/duplicates/unclassified", component: DuplicatesView, props: { organized: false } },
     { path: "/duplicates/classified", component: DuplicatesView, props: { organized: true } },
+    { path: "/duplicates/all", component: DuplicatesView, props: { combined: true } },
     { path: "/jobs", component: JobsView },
     { path: "/log", component: LogView },
     { path: "/settings", component: SettingsView },

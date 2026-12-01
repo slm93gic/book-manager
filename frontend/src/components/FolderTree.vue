@@ -1,5 +1,5 @@
 <template>
-  <div class="tree panel">
+  <div class="tree panel" :aria-busy="loading">
     <div class="panel-head">
       <h2>目录</h2>
       <button
@@ -8,9 +8,11 @@
         class="tree-eye tree-bulk-eye"
         :class="{ off: allHidden }"
         :title="allHidden ? '一键显示全部目录图书' : '一键隐藏全部目录图书'"
+        :disabled="loading"
         @click="toggleAllVisibility"
       >{{ allHidden ? "🙈" : "👁" }}</button>
     </div>
+    <ListLoading :show="loading" />
     <div
       class="tree-item"
       :class="{ active: selectedId === root?.id, over: overId === root?.id }"
@@ -32,12 +34,13 @@
       @drop="drop"
       @visibility="onVisibility"
     />
-    <p v-if="!root" class="muted">{{ store === "shelf" ? "books 下还没有分类。" : "扫描之后这里会显示分类目录。" }}</p>
+    <p v-if="!loading && !root" class="muted">{{ store === "shelf" ? "books 下还没有分类。" : "扫描之后这里会显示分类目录。" }}</p>
   </div>
 </template>
 
 <script setup lang="ts">
 import { computed, defineComponent, h, onMounted, ref } from "vue";
+import ListLoading from "./ListLoading.vue";
 import { api, type FolderNode } from "../api";
 
 const props = defineProps<{ selectedId: number | null; store?: string }>();
@@ -45,6 +48,7 @@ const emit = defineEmits<{ select: [FolderNode]; dropBooks: [FolderNode]; visibi
 const root = ref<FolderNode | null>(null);
 const nodes = ref<Array<FolderNode & { children?: FolderNode[]; open?: boolean }>>([]);
 const overId = ref<number | null>(null);
+const loading = ref(false);
 const showVisibility = computed(() => (props.store || "library") === "shelf");
 const folderStore = computed(() => props.store || "library");
 const allHidden = computed(
@@ -52,6 +56,7 @@ const allHidden = computed(
 );
 
 async function load() {
+  loading.value = true;
   try {
     const data = await api<{ items: FolderNode[]; root: FolderNode | null }>(
       `/api/folders?store=${folderStore.value}`,
@@ -61,6 +66,8 @@ async function load() {
   } catch {
     root.value = null;
     nodes.value = [];
+  } finally {
+    loading.value = false;
   }
 }
 

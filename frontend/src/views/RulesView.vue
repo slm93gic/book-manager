@@ -1,5 +1,5 @@
 <template>
-  <section class="page">
+  <section class="page list-host" :aria-busy="loading">
     <h1>分类规则</h1>
     <p class="muted">规则按顺序匹配，先命中的先生效。扫描结束不会自动移动，必须在这里预览后执行。</p>
     <form class="panel" style="padding: 12px; margin-bottom: 12px" @submit.prevent="save">
@@ -16,16 +16,18 @@
         <input v-model="form.formats" placeholder="格式，如 epub,pdf" />
         <input v-model="form.path_prefix" placeholder="当前路径前缀" />
       </div>
-      <button class="primary" type="submit">保存规则</button>
+      <button class="primary" type="submit" :disabled="loading">保存规则</button>
     </form>
+    <ListLoading :show="loading" />
+    <p v-if="!loading && !rules.length" class="empty">没有分类规则。</p>
     <article v-for="rule in rules" :key="rule.id" class="panel" style="padding: 12px; margin-bottom: 8px">
       <strong>{{ rule.priority }}. {{ rule.name }}</strong>
       <span class="muted"> → {{ rule.target_relative_path }}</span>
       <span v-if="!rule.enabled" class="tag">停用</span>
       <p class="path">{{ JSON.stringify(rule.conditions) }}</p>
       <div class="row">
-        <button class="ghost" @click="toggle(rule)">{{ rule.enabled ? "停用" : "启用" }}</button>
-        <button class="danger" @click="remove(rule.id)">删除</button>
+        <button class="ghost" :disabled="loading" @click="toggle(rule)">{{ rule.enabled ? "停用" : "启用" }}</button>
+        <button class="danger" :disabled="loading" @click="remove(rule.id)">删除</button>
       </div>
     </article>
     <div class="toolbar">
@@ -46,6 +48,7 @@
 
 <script setup lang="ts">
 import { onMounted, reactive, ref } from "vue";
+import ListLoading from "../components/ListLoading.vue";
 import { api, ApiError, waitJob } from "../api";
 
 interface Rule {
@@ -65,13 +68,22 @@ const plan = ref<{ total: number; groups: { rule_id: number; name: string; targe
 const previewed = ref(false);
 const message = ref("");
 const error = ref(false);
+const loading = ref(false);
 
 function list(value: string) {
   return value.split(/[、,，]/).map((item) => item.trim()).filter(Boolean);
 }
 
 async function load() {
-  rules.value = (await api<{ items: Rule[] }>("/api/rules")).items;
+  loading.value = true;
+  try {
+    rules.value = (await api<{ items: Rule[] }>("/api/rules")).items;
+  } catch (err) {
+    message.value = err instanceof ApiError ? err.message : "加载失败";
+    error.value = true;
+  } finally {
+    loading.value = false;
+  }
 }
 
 async function save() {

@@ -25,7 +25,9 @@ from .catalog import (
     list_book_ids,
     list_books,
     list_duplicates,
+    list_duplicates_combined,
     ignore_duplicate_group,
+    ignore_duplicate_group_combined,
     list_folders,
     list_tags,
     merge_tags,
@@ -293,11 +295,26 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
 
     @app.get("/api/books/duplicates")
     def book_duplicates(request: Request, page: int = 1, page_size: int = 10):
-        return list_duplicates(active_db(request), page=page, page_size=page_size)
+        store = request.query_params.get("store") or "library"
+        if store == "all":
+            selected = request.app.state.core
+            sync_shelf(selected.db, selected.shelf)
+            return list_duplicates_combined(selected.db, selected.shelf, page=page, page_size=page_size)
+        return list_duplicates(active_db(request), page=page, page_size=page_size, store=store)
 
     @app.post("/api/books/duplicates/ignore")
-    def ignore_duplicates(body: DeleteBooksBody, request: Request):
+    def ignore_duplicates(body: IgnoreDuplicatesBody, request: Request):
+        store = request.query_params.get("store") or "library"
         try:
+            if store == "all":
+                selected = request.app.state.core
+                sync_shelf(selected.db, selected.shelf)
+                books = (
+                    [{"id": item.id, "store": item.store} for item in body.books]
+                    if body.books
+                    else [{"id": book_id, "store": "library"} for book_id in body.book_ids]
+                )
+                return ignore_duplicate_group_combined(selected.db, selected.shelf, books)
             return ignore_duplicate_group(active_db(request), body.book_ids)
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
@@ -721,6 +738,16 @@ class WriteTagsBody(BaseModel):
 
 class DeleteBooksBody(BaseModel):
     book_ids: list[int] = Field(default_factory=list)
+
+
+class IgnoreDuplicateBook(BaseModel):
+    id: int
+    store: str = "library"
+
+
+class IgnoreDuplicatesBody(BaseModel):
+    book_ids: list[int] = Field(default_factory=list)
+    books: list[IgnoreDuplicateBook] = Field(default_factory=list)
 
 
 class EditTagsBody(BaseModel):

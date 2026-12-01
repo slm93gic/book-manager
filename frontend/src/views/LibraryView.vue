@@ -90,10 +90,7 @@
       />
       <FolderTree v-else :key="route.path" ref="tree" :store="store" :selected-id="selectedFolder?.id ?? null" @select="choose" @drop-books="onDrop" @visibility="onFolderVisibility" />
       <div class="panel list" :aria-busy="listLoading || busy">
-        <div v-if="listLoading" class="list-loading">
-          <span class="btn-spinner dark" aria-hidden="true"></span>
-          <span>加载中…</span>
-        </div>
+        <ListLoading :show="listLoading" />
         <div v-if="unclassified || organized" class="dir-filter">
           <button type="button" class="dir-trigger" :disabled="blocked" @click="toggleDir">
             <span>{{ dirLabel }}</span>
@@ -411,6 +408,7 @@ import { computed, nextTick, onMounted, reactive, ref, watch } from "vue";
 import { useRoute } from "vue-router";
 import BookDrawer from "../components/BookDrawer.vue";
 import FolderTree from "../components/FolderTree.vue";
+import ListLoading from "../components/ListLoading.vue";
 import Pager from "../components/Pager.vue";
 import SuggestTree from "../components/SuggestTree.vue";
 import { api, ApiError, coverFallback, coverUrl, defaultCover, waitJob, type BookRow, type FolderNode, type Job } from "../api";
@@ -439,7 +437,7 @@ const suggestions = ref<{ name: string; count: number; books_hidden?: number }[]
 const allTitleInitialsHidden = computed(
   () => suggestions.value.length > 0 && suggestions.value.every((item) => !!Number(item.books_hidden || 0)),
 );
-const sort = ref("name");
+const sort = ref("title");
 const order = ref("asc");
 const recursive = ref(false);
 const selectedFolder = ref<FolderNode | null>(null);

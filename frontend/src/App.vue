@@ -18,6 +18,7 @@
       <p class="nav-label">整理</p>
       <router-link to="/duplicates/unclassified" title="未分类重复"><span class="nav-icon">🔁</span><span class="nav-text">未分类重复</span></router-link>
       <router-link to="/duplicates/classified" title="已整理重复"><span class="nav-icon">📑</span><span class="nav-text">已整理重复</span></router-link>
+      <router-link to="/duplicates/all" title="全部重复"><span class="nav-icon">🔀</span><span class="nav-text">全部重复</span></router-link>
       <p class="nav-label">记录</p>
       <router-link to="/jobs" title="任务"><span class="nav-icon">📋</span><span class="nav-text">任务</span></router-link>
       <router-link to="/log" title="操作日志"><span class="nav-icon">📝</span><span class="nav-text">操作日志</span></router-link>
