@@ -5,21 +5,6 @@
       <p v-if="groupCount" class="dup-stats"><strong>{{ groupCount }}</strong> 组<span></span><strong>{{ bookCount }}</strong> 本</p>
     </header>
     <div class="dup-delete-dock">
-      <div v-if="opProgress" class="dup-delete-progress" data-status="running">
-        <div class="job-meter">
-          <span>{{ opProgress.label }} {{ opProgress.done }} / {{ opProgress.total }}</span>
-          <div
-            class="job-track"
-            role="progressbar"
-            :aria-valuenow="opPercent"
-            aria-valuemin="0"
-            aria-valuemax="100"
-          >
-            <div class="job-fill" :style="{ width: `${opPercent}%` }"></div>
-          </div>
-        </div>
-        <p class="muted">已删除 {{ opProgress.deleted }} · 失败 {{ opProgress.failed }}</p>
-      </div>
       <div class="dup-delete-bar">
         <span class="dup-selected">已选 <strong>{{ picked.size }}</strong> 本</span>
         <button class="danger" :disabled="!picked.size || !!opProgress || loading" @click="removeBooks">
@@ -92,6 +77,7 @@ import BookDrawer from "../components/BookDrawer.vue";
 import ListLoading from "../components/ListLoading.vue";
 import Pager from "../components/Pager.vue";
 import { api, ApiError, coverFallback, coverUrl, defaultCover, type Job } from "../api";
+import { clearProgressCard, setProgressCard, watchToastMessage } from "../toast";
 
 const props = defineProps<{ organized?: boolean; combined?: boolean }>();
 const organized = computed(() => !!props.organized);
@@ -111,6 +97,7 @@ const detailId = ref<number | null>(null);
 const detailStore = ref("library");
 const message = ref("");
 const error = ref(false);
+watchToastMessage(message, error);
 const loading = ref(false);
 type OpProgress = {
   label: string;
@@ -120,11 +107,28 @@ type OpProgress = {
   failed: number;
 };
 const opProgress = ref<OpProgress | null>(null);
-const opPercent = computed(() => {
-  const progress = opProgress.value;
-  if (!progress || !progress.total) return 0;
-  return Math.max(0, Math.min(100, Math.round((progress.done / progress.total) * 100)));
-});
+const LOCAL_PROGRESS_ID = "dup-op";
+
+function syncLocalProgress(next: OpProgress | null) {
+  if (!next) {
+    clearProgressCard(LOCAL_PROGRESS_ID);
+    return;
+  }
+  const total = Math.max(1, next.total);
+  const done = Math.max(0, Math.min(total, next.done));
+  setProgressCard({
+    id: LOCAL_PROGRESS_ID,
+    title: `${next.label} ${done} / ${total}`,
+    detail: `已删除 ${next.deleted} · 失败 ${next.failed}`,
+    percent: Math.round((done / total) * 100),
+    status: "running",
+  });
+}
+
+function setDupProgress(next: OpProgress | null) {
+  opProgress.value = next;
+  syncLocalProgress(next);
+}
 
 interface DuplicateBook {
   id: number;
@@ -164,25 +168,25 @@ async function waitDeleteProgress(
   base = { done: 0, deleted: 0, failed: 0, total: totalHint },
 ) {
   const total = Math.max(1, base.total || totalHint);
-  opProgress.value = {
+  setDupProgress({
     label: "删除",
     done: base.done,
     total,
     deleted: base.deleted,
     failed: base.failed,
-  };
+  });
   while (true) {
     const job = await api<Job>(`/api/jobs/${jobId}`);
     const progress = job.progress || {};
     const jobTotal = Math.max(1, Number(progress.total || totalHint) || 1);
     const jobDone = Math.min(jobTotal, Number(progress.done || 0) || 0);
-    opProgress.value = {
+    setDupProgress({
       label: "删除",
       done: Math.min(total, base.done + jobDone),
       total,
       deleted: base.deleted + (Number(progress.deleted || 0) || 0),
       failed: base.failed + (Number(progress.failed || 0) || 0),
-    };
+    });
     if (["completed", "failed", "cancelled", "interrupted"].includes(job.status)) return job;
     await new Promise((resolve) => setTimeout(resolve, 400));
   }
@@ -392,7 +396,7 @@ async function removeGroup(group: { books: DuplicateBook[] }) {
       picked.value = new Set([...picked.value].filter((key) => !keys.has(key)));
       await load();
     } finally {
-      opProgress.value = null;
+      setDupProgress(null);
     }
   });
 }
@@ -410,7 +414,7 @@ async function removeBooks() {
       picked.value = new Set();
       await load();
     } finally {
-      opProgress.value = null;
+      setDupProgress(null);
     }
   });
 }

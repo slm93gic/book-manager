@@ -140,6 +140,7 @@
 <script setup lang="ts">
 import { computed, reactive, ref, watch } from "vue";
 import { api, ApiError, coverFallback, coverUrl, defaultCover } from "../api";
+import { watchToastMessage } from "../toast";
 
 const props = defineProps<{ bookId: number | null; store?: string }>();
 const emit = defineEmits<{ close: []; saved: [] }>();
@@ -157,6 +158,8 @@ const authors = ref("");
 const tags = ref("");
 const error = ref("");
 const notice = ref("");
+watchToastMessage(notice);
+watchToastMessage(error, error);
 const showCover = ref(true);
 const aiLoading = ref(false);
 const saving = ref(false);

@@ -26,9 +26,11 @@
 import { onMounted, ref } from "vue";
 import ListLoading from "../components/ListLoading.vue";
 import { api, ApiError } from "../api";
+import { watchToastMessage } from "../toast";
 
 const tags = ref<{ id: number; name: string; count: number }[]>([]);
 const message = ref("");
+watchToastMessage(message);
 const loading = ref(false);
 
 async function load() {

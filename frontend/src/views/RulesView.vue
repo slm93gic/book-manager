@@ -50,6 +50,7 @@
 import { onMounted, reactive, ref } from "vue";
 import ListLoading from "../components/ListLoading.vue";
 import { api, ApiError, waitJob } from "../api";
+import { watchToastMessage } from "../toast";
 
 interface Rule {
   id: number;
@@ -68,6 +69,7 @@ const plan = ref<{ total: number; groups: { rule_id: number; name: string; targe
 const previewed = ref(false);
 const message = ref("");
 const error = ref(false);
+watchToastMessage(message, error);
 const loading = ref(false);
 
 function list(value: string) {

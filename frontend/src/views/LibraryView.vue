@@ -63,22 +63,6 @@
       </div>
     </div>
     <p v-if="message" class="notice" :class="{ error }">{{ message }}</p>
-    <div v-if="opProgress" class="rename-progress" data-status="running">
-      <div class="job-meter">
-        <span>{{ opProgress.label }} {{ opProgress.done }} / {{ opProgress.total }}</span>
-        <div
-          class="job-track"
-          role="progressbar"
-          :aria-valuenow="opPercent"
-          aria-valuemin="0"
-          aria-valuemax="100"
-        >
-          <div class="job-fill" :style="{ width: `${opPercent}%` }"></div>
-        </div>
-      </div>
-      <p class="muted">{{ opProgress.primaryLabel }} {{ opProgress.updated }} · 回写 {{ opProgress.written }} · 失败 {{ opProgress.failed }}</p>
-    </div>
-    <p v-if="busy" class="page-loading-bar"><span class="btn-spinner dark" aria-hidden="true"></span>操作进行中…</p>
     <div class="split" :class="{ solo: !unclassified && !organized }">
       <SuggestTree
         v-if="unclassified"
@@ -416,6 +400,7 @@ import Pager from "../components/Pager.vue";
 import SuggestTree from "../components/SuggestTree.vue";
 import { api, ApiError, coverFallback, coverUrl, defaultCover, waitJob, type BookRow, type FolderNode, type Job } from "../api";
 import { scrollPageBottom, scrollPageTop } from "../scroll";
+import { clearProgressCard, pushToast, setProgressCard, watchToastMessage } from "../toast";
 
 const props = defineProps<{ unclassified?: boolean; organized?: boolean }>();
 const route = useRoute();
@@ -456,6 +441,7 @@ const pagePartial = computed(() => books.value.some((book) => picked.value.has(b
 const detailId = ref<number | null>(null);
 const message = ref("");
 const error = ref(false);
+watchToastMessage(message, error);
 const listLoading = ref(false);
 const busy = ref(false);
 const blocked = computed(() => listLoading.value || busy.value);
@@ -470,30 +456,66 @@ type OpProgress = {
   failed: number;
 };
 const opProgress = ref<OpProgress | null>(null);
-const opPercent = computed(() => {
-  const progress = opProgress.value;
-  if (!progress || !progress.total) return 0;
-  return Math.max(0, Math.min(100, Math.round((progress.done / progress.total) * 100)));
-});
 const RENAME_CONCURRENCY = 4;
+const LOCAL_PROGRESS_ID = "local-op";
+
+function syncLocalProgress(next: OpProgress | null) {
+  if (!next) {
+    clearProgressCard(LOCAL_PROGRESS_ID);
+    return;
+  }
+  const total = Math.max(1, next.total);
+  const done = Math.max(0, Math.min(total, next.done));
+  setProgressCard({
+    id: LOCAL_PROGRESS_ID,
+    title: `${next.label} ${done} / ${total}`,
+    detail: `${next.primaryLabel} ${next.updated} · 回写 ${next.written} · 失败 ${next.failed}`,
+    percent: Math.round((done / total) * 100),
+    status: "running",
+  });
+}
 
 function setOpProgress(next: OpProgress | null) {
   opProgress.value = next;
+  syncLocalProgress(next);
 }
 
 function bumpOpProgress(patch: Partial<Pick<OpProgress, "done" | "updated" | "written" | "failed">>) {
   const current = opProgress.value;
   if (!current) return;
-  opProgress.value = {
+  const next = {
     ...current,
     done: current.done + (patch.done || 0),
     updated: current.updated + (patch.updated || 0),
     written: current.written + (patch.written || 0),
     failed: current.failed + (patch.failed || 0),
   };
+  opProgress.value = next;
+  syncLocalProgress(next);
 }
 
-async function waitJobProgress(jobId: number, label: string, primaryLabel: string, totalHint: number) {
+type AiChange = {
+  id: number;
+  title: string;
+  before_title?: string;
+  fields: { field: string; label: string; before: string; after: string }[];
+};
+
+function formatAiChangeLog(change: AiChange) {
+  const titleChange = change.fields.find((item) => item.field === "title");
+  const before = (titleChange?.before || change.before_title || "—").trim() || "—";
+  const after = (titleChange?.after || change.title || "—").trim() || "—";
+  if (before === after) return "";
+  return `AI修正 书名：${before} → ${after}`;
+}
+
+async function waitJobProgress(
+  jobId: number,
+  label: string,
+  primaryLabel: string,
+  totalHint: number,
+  onProgress?: (progress: Record<string, unknown>, job: Job) => void,
+) {
   setOpProgress({
     label,
     primaryLabel,
@@ -508,7 +530,7 @@ async function waitJobProgress(jobId: number, label: string, primaryLabel: strin
     const progress = job.progress || {};
     const total = Math.max(1, Number(progress.total || totalHint) || 1);
     const done = Math.min(total, Number(progress.done || 0) || 0);
-    opProgress.value = {
+    setOpProgress({
       label,
       primaryLabel,
       done,
@@ -516,7 +538,8 @@ async function waitJobProgress(jobId: number, label: string, primaryLabel: strin
       updated: Number(progress.updated || 0) || 0,
       written: Number(progress.written || 0) || 0,
       failed: Number(progress.failed || 0) || 0,
-    };
+    });
+    onProgress?.(progress, job);
     if (["completed", "failed", "cancelled", "interrupted"].includes(job.status)) return job;
     await new Promise((resolve) => setTimeout(resolve, 400));
   }
@@ -1014,9 +1037,21 @@ async function aiFixPicked() {
       body: JSON.stringify({ book_ids: ids }),
     });
     message.value = `正在 AI 修正 ${ids.length} 本…`;
+    const seen = new Set<number>();
+    const logChange = (change: AiChange | null | undefined) => {
+      if (!change || seen.has(change.id)) return;
+      const text = formatAiChangeLog(change);
+      if (!text) return;
+      seen.add(change.id);
+      pushToast(text, "success", 12000);
+    };
     try {
-      const done = await waitJobProgress(job.id, "AI修正", "已修正", ids.length);
+      const done = await waitJobProgress(job.id, "AI修正", "已修正", ids.length, (progress) => {
+        logChange(progress.change as AiChange | undefined);
+        for (const item of (progress.changes as AiChange[] | undefined) || []) logChange(item);
+      });
       const progress = done.progress || {};
+      for (const item of (progress.changes as AiChange[] | undefined) || []) logChange(item);
       const updated = Number(progress.updated || 0);
       const written = Number(progress.written || 0);
       const failed = Number(progress.failed || 0);
@@ -1604,6 +1639,20 @@ async function act(fn: () => Promise<unknown>) {
     busy.value = false;
   }
 }
+
+watch([busy, opProgress], ([isBusy, progress]) => {
+  if (progress) return;
+  if (isBusy) {
+    setProgressCard({
+      id: LOCAL_PROGRESS_ID,
+      title: "操作进行中…",
+      percent: null,
+      status: "running",
+    });
+    return;
+  }
+  clearProgressCard(LOCAL_PROGRESS_ID);
+});
 
 onMounted(async () => {
   const settings = await api<{ batch_threshold: number; classify_share?: string; smb_host?: string }>("/api/settings");

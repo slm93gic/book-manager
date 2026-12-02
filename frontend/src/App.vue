@@ -5,6 +5,7 @@
         <component :is="Component" :key="current.path" />
       </transition>
     </router-view>
+    <ToastStack />
   </div>
   <div v-else class="app-shell" :class="{ 'nav-collapsed': navCollapsed }">
     <aside class="nav">
@@ -26,37 +27,22 @@
       <router-link to="/settings" title="设置"><span class="nav-icon">⚙️</span><span class="nav-text">设置</span></router-link>
     </aside>
     <div class="main">
-      <transition-group v-if="active.length" name="banner" tag="div" class="job-banners">
-      <div v-for="job in active" :key="job.id" class="job-banner" :data-status="job.status">
-        <div class="job-meter">
-          <span>{{ label(job) }}</span>
-          <div
-            v-if="percent(job) !== null"
-            class="job-track"
-            role="progressbar"
-            :aria-valuenow="percent(job) ?? 0"
-            aria-valuemin="0"
-            aria-valuemax="100"
-          >
-            <div class="job-fill" :style="{ width: `${percent(job)}%` }"></div>
-          </div>
-        </div>
-        <router-link to="/jobs">查看任务</router-link>
-      </div>
-      </transition-group>
       <router-view v-slot="{ Component, route: current }">
         <transition name="page-switch" mode="out-in" appear>
           <component :is="Component" :key="current.path" />
         </transition>
       </router-view>
     </div>
+    <ToastStack />
   </div>
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from "vue";
+import { computed, onMounted, onUnmounted, ref, watch } from "vue";
 import { useRoute, useRouter } from "vue-router";
+import ToastStack from "./components/ToastStack.vue";
 import { api, type Job } from "./api";
+import { replaceProgressGroup, toastFromButton } from "./toast";
 
 const route = useRoute();
 const router = useRouter();
@@ -64,6 +50,7 @@ const bare = computed(() => route.path === "/login");
 const navCollapsed = ref(localStorage.getItem("bm_nav_collapsed") === "1");
 watch(navCollapsed, (value) => localStorage.setItem("bm_nav_collapsed", value ? "1" : "0"));
 const active = ref<Job[]>([]);
+let pollTimer: number | null = null;
 
 const labels: Record<string, string> = {
   queued: "排队中",
@@ -94,21 +81,65 @@ function label(job: Job) {
   return [name, state, count, sameCount ? "" : message].filter(Boolean).join(" ");
 }
 
+/** 页面内 waitJobProgress 已展示的本地进度，避免右下角重复卡片。 */
+const PAGE_TRACKED_JOBS = new Set(["ai_fix", "replace", "delete"]);
+
+function syncJobProgress(jobs: Job[]) {
+  replaceProgressGroup(
+    "job-",
+    jobs
+      .filter((job) => !PAGE_TRACKED_JOBS.has(job.type))
+      .map((job) => ({
+        id: `job-${job.id}`,
+        title: label(job),
+        detail: job.message && !label(job).includes(job.message) ? job.message : undefined,
+        percent: percent(job),
+        status: job.status,
+        href: "/jobs",
+      })),
+  );
+}
+
 async function refresh() {
-  if (bare.value) return;
+  if (bare.value) {
+    replaceProgressGroup("job-", []);
+    active.value = [];
+    return;
+  }
   try {
     const data = await api<{ items: Job[] }>("/api/jobs?page=1&page_size=100");
     active.value = data.items.filter((item) => ["queued", "running", "paused"].includes(item.status));
+    syncJobProgress(active.value);
   } catch {
     active.value = [];
+    replaceProgressGroup("job-", []);
   }
 }
 
+function onGlobalClick(event: MouseEvent) {
+  const target = event.target;
+  if (!(target instanceof Element)) return;
+  const button = target.closest("button, summary");
+  if (!(button instanceof HTMLElement)) return;
+  toastFromButton(button);
+}
+
 onMounted(async () => {
+  document.addEventListener("click", onGlobalClick, true);
   const status = await api<{ has_password: boolean; logged_in: boolean }>("/api/auth/status");
   if (!status.logged_in && route.path !== "/login") router.replace("/login");
   if (status.logged_in && route.path === "/login") router.replace("/unclassified");
-  if (status.logged_in) refresh();
+  if (status.logged_in) {
+    refresh();
+    pollTimer = window.setInterval(() => {
+      if (!bare.value) refresh();
+    }, 1500);
+  }
+});
+
+onUnmounted(() => {
+  document.removeEventListener("click", onGlobalClick, true);
+  if (pollTimer) window.clearInterval(pollTimer);
 });
 
 watch(

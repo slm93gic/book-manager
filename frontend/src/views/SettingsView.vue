@@ -157,6 +157,7 @@
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref } from "vue";
 import { api, ApiError } from "../api";
+import { watchToastMessage } from "../toast";
 
 type SettingsTab = "nas" | "scan" | "ai" | "password";
 
@@ -255,6 +256,7 @@ const form = reactive({
 const status = ref<any>(null);
 const message = ref("");
 const error = ref(false);
+watchToastMessage(message, error);
 const oldPassword = ref("");
 const password = ref("");
 const aiVerifying = ref(false);

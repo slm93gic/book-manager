@@ -225,6 +225,50 @@ def suggest_book_metadata(db: Database, book_id: int, settings_db: Database | No
     return suggestion
 
 
+_FIELD_LABELS = {
+    "title": "书名",
+    "authors": "作者",
+    "tags": "标签",
+    "series": "丛书",
+    "series_index": "丛书序号",
+    "publisher": "出版社",
+    "isbn": "ISBN",
+    "description": "简介",
+}
+
+
+def _meta_text(value) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, list):
+        return "、".join(str(item).strip() for item in value if str(item).strip())
+    return str(value).strip()
+
+
+def _book_meta_snapshot(book: dict) -> dict:
+    return {
+        "title": _meta_text(book.get("title")),
+        "authors": list(book.get("authors") or []),
+        "tags": list(book.get("tags") or []),
+        "series": _meta_text(book.get("series")),
+        "series_index": _meta_text(book.get("series_index")),
+        "publisher": _meta_text(book.get("publisher")),
+        "isbn": _meta_text(book.get("isbn")),
+        "description": _meta_text(book.get("description")),
+    }
+
+
+def _diff_meta(before: dict, after: dict) -> list[dict]:
+    changes: list[dict] = []
+    for key, label in _FIELD_LABELS.items():
+        old = _meta_text(before.get(key))
+        new = _meta_text(after.get(key))
+        if old == new:
+            continue
+        changes.append({"field": key, "label": label, "before": old or "—", "after": new or "—"})
+    return changes
+
+
 def apply_ai_fix_batch(
     db: Database,
     book_ids: list[int],
@@ -245,8 +289,10 @@ def apply_ai_fix_batch(
     written = 0
     unchanged = 0
     failed: list[dict] = []
+    changes: list[dict] = []
     stopped = False
     total = len(ids)
+    last_change: dict | None = None
 
     def report(done: int) -> None:
         if on_progress:
@@ -259,6 +305,8 @@ def apply_ai_fix_batch(
                     "written": written,
                     "failed": len(failed),
                     "unchanged": unchanged,
+                    "change": last_change,
+                    "changes": changes[-20:],
                 }
             )
 
@@ -267,7 +315,10 @@ def apply_ai_fix_batch(
         if runner is not None and runner.checkpoint() == "cancelled":
             stopped = True
             break
+        last_change = None
         try:
+            before_book = get_book(db, book_id)
+            before = _book_meta_snapshot(before_book)
             suggestion = suggest_book_metadata(db, book_id, settings_db=settings_db)
             payload = {
                 "title": suggestion.get("title") or "",
@@ -284,6 +335,8 @@ def apply_ai_fix_batch(
                 "lock_series": True,
             }
             result = update_book(db, book_id, payload)
+            after = _book_meta_snapshot(result)
+            field_changes = _diff_meta(before, after)
         except ValueError as exc:
             failed.append({"id": book_id, "error": str(exc)})
             report(index)
@@ -293,11 +346,22 @@ def apply_ai_fix_batch(
             report(index)
             continue
         if result.get("meta_error"):
-            failed.append({"id": book_id, "error": result["meta_error"]})
-        elif result.get("meta_written") or result.get("opf_written"):
+            failed.append({"id": book_id, "title": before.get("title") or "", "error": result["meta_error"]})
+        elif field_changes:
             updated += 1
-            if result.get("meta_written"):
-                written += 1
+            if result.get("meta_written") or result.get("opf_written"):
+                if result.get("meta_written"):
+                    written += 1
+            title_changes = [item for item in field_changes if item["field"] == "title"]
+            if title_changes:
+                entry = {
+                    "id": book_id,
+                    "title": after.get("title") or before.get("title") or "未命名",
+                    "before_title": before.get("title") or "",
+                    "fields": title_changes,
+                }
+                changes.append(entry)
+                last_change = entry
         else:
             unchanged += 1
         report(index)
@@ -306,5 +370,6 @@ def apply_ai_fix_batch(
         "written": written,
         "unchanged": unchanged,
         "failed": failed,
+        "changes": changes,
         "stopped": stopped,
     }

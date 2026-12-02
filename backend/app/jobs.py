@@ -433,6 +433,7 @@ class JobManager:
             "failed": len(result["failed"]),
             "unchanged": result["unchanged"],
             "errors": result["failed"],
+            "changes": result.get("changes") or [],
         }
         if runner._cancel.is_set() or result.get("stopped"):
             self.mark(job_id, "cancelled", summary, final)

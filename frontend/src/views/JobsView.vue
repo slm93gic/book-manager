@@ -42,12 +42,14 @@ import { onMounted, ref } from "vue";
 import ListLoading from "../components/ListLoading.vue";
 import Pager from "../components/Pager.vue";
 import { api, ApiError, type Job } from "../api";
+import { watchToastMessage } from "../toast";
 
 const jobs = ref<Job[]>([]);
 const page = ref(1);
 const total = ref(0);
 const pageSize = 10;
 const message = ref("");
+watchToastMessage(message);
 const loading = ref(false);
 const busy = ref(false);
 const names: Record<string, string> = { scan: "扫描", move: "移动", delete: "删除", rules: "整理", replace: "替换", ai_fix: "AI修正" };

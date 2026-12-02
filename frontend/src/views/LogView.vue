@@ -36,11 +36,13 @@
 import { onMounted, ref } from "vue";
 import ListLoading from "../components/ListLoading.vue";
 import { api, ApiError } from "../api";
+import { watchToastMessage } from "../toast";
 
 const items = ref<any[]>([]);
 const details = ref<any[]>([]);
 const openId = ref<number | null>(null);
 const message = ref("");
+watchToastMessage(message);
 const loading = ref(false);
 
 const statusText: Record<string, string> = {

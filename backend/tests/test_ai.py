@@ -165,6 +165,13 @@ def test_apply_ai_fix_batch_updates_and_writes(tmp_path: Path, monkeypatch):
     assert result["failed"] == []
     assert result["updated"] == 1
     assert result["written"] == 1
+    assert len(result["changes"]) == 1
+    change = result["changes"][0]
+    assert change["title"] == "新书名"
+    assert [item["field"] for item in change["fields"]] == ["title"]
+    title_change = change["fields"][0]
+    assert title_change["after"] == "新书名"
+    assert title_change["before"]
     detail = get_book(db, book["id"])
     assert detail["title"] == "新书名"
     assert detail["authors"] == ["新作者"]

@@ -15,11 +15,13 @@
 import { onMounted, ref } from "vue";
 import { useRouter } from "vue-router";
 import { api, ApiError, saveToken } from "../api";
+import { watchToastMessage } from "../toast";
 
 const router = useRouter();
 const setup = ref(false);
 const password = ref("");
 const error = ref("");
+watchToastMessage(error, error);
 
 onMounted(async () => {
   const status = await api<{ has_password: boolean; logged_in: boolean }>("/api/auth/status");
