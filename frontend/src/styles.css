@@ -1335,6 +1335,17 @@ table.plain tr:last-child td { border-bottom: 0; }
   .lib-card, .dup-card { grid-template-columns: auto 72px minmax(0, 1fr); gap: 8px; padding: 10px; }
   .lib-cards .cover, .dup-cards .cover { width: 72px; height: 100px; }
 }
+.poster-cards.painting,
+.dup-cards.painting {
+  user-select: none;
+  cursor: cell;
+  -webkit-user-drag: none;
+}
+.poster-cards.painting .poster-card,
+.dup-cards.painting .dup-card {
+  cursor: cell;
+  -webkit-user-drag: none;
+}
 .poster-cards {
   grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
   justify-content: stretch;

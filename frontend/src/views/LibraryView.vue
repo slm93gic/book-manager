@@ -137,15 +137,16 @@
           <div class="lib-select">
             <label class="check"><input ref="pageBox" type="checkbox" title="全选本页" :checked="pageChecked" @change="togglePage" /> 全选本页</label>
           </div>
-          <div class="lib-cards poster-cards">
+          <div class="lib-cards poster-cards" :class="{ painting: !!paintSelect }">
             <article
               v-for="book in books"
               :key="book.id"
               class="poster-card"
+              :data-book-id="book.id"
               :class="{ picked: picked.has(book.id), conflict: book.name_conflict, pending: !bookHasFormat(book) }"
               draggable="true"
-              @dragstart="drag($event, book.id)"
-              @click="toggle(book.id)"
+              @pointerdown="onPosterPointerDown($event, book.id)"
+              @dragstart="onPosterDragStart($event, book.id)"
             >
               <span class="poster-cover">
                 <input type="checkbox" :checked="picked.has(book.id)" @click.stop @change="toggle(book.id)" />
@@ -399,6 +400,7 @@ import ListLoading from "../components/ListLoading.vue";
 import Pager from "../components/Pager.vue";
 import SuggestTree from "../components/SuggestTree.vue";
 import { api, ApiError, coverFallback, coverUrl, defaultCover, waitJob, type BookRow, type FolderNode, type Job } from "../api";
+import { usePaintSelect } from "../paintSelect";
 import { scrollPageBottom, scrollPageTop } from "../scroll";
 import { clearProgressCard, pushToast, setProgressCard, watchToastMessage } from "../toast";
 
@@ -1336,6 +1338,29 @@ function toggle(id: number) {
   if (next.has(id)) next.delete(id);
   else next.add(id);
   picked.value = next;
+}
+
+function setPicked(id: number, on: boolean) {
+  const next = new Set(picked.value);
+  if (on) next.add(id);
+  else next.delete(id);
+  picked.value = next;
+}
+
+const { paintSelect, onPointerDown: onPosterPointerDown, onDragStart: allowPosterDrag } = usePaintSelect<number>({
+  cardSelector: ".poster-card",
+  isBlocked: () => blocked.value,
+  has: (id) => picked.value.has(id),
+  set: setPicked,
+  parseId: (raw) => {
+    const id = Number(raw);
+    return Number.isFinite(id) ? id : null;
+  },
+});
+
+function onPosterDragStart(event: DragEvent, id: number) {
+  if (!allowPosterDrag(event)) return;
+  drag(event, id);
 }
 
 const dragging = ref<number[]>([]);

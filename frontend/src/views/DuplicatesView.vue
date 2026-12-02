@@ -28,13 +28,14 @@
           <button class="ghost" :disabled="loading || !!opProgress" @click="ignoreGroup(group)">忽视</button>
         </div>
       </div>
-      <div class="dup-cards">
+      <div class="dup-cards" :class="{ painting: !!paintSelect }">
         <article
           v-for="book in group.books"
           :key="pickKey(book)"
           class="dup-card"
+          :data-pick-key="pickKey(book)"
           :class="{ picked: picked.has(pickKey(book)), pending: !bookHasFormat(book) }"
-          @click="toggle(book)"
+          @pointerdown="onCardPointerDown($event, pickKey(book))"
         >
           <input type="checkbox" :checked="picked.has(pickKey(book))" @click.stop @change="toggle(book)" />
           <img
@@ -77,6 +78,7 @@ import BookDrawer from "../components/BookDrawer.vue";
 import ListLoading from "../components/ListLoading.vue";
 import Pager from "../components/Pager.vue";
 import { api, ApiError, coverFallback, coverUrl, defaultCover, type Job } from "../api";
+import { usePaintSelect } from "../paintSelect";
 import { clearProgressCard, setProgressCard, watchToastMessage } from "../toast";
 
 const props = defineProps<{ organized?: boolean; combined?: boolean }>();
@@ -276,6 +278,22 @@ function toggle(book: DuplicateBook) {
   else next.add(key);
   picked.value = next;
 }
+
+function setPickedKey(key: string, on: boolean) {
+  const next = new Set(picked.value);
+  if (on) next.add(key);
+  else next.delete(key);
+  picked.value = next;
+}
+
+const { paintSelect, onPointerDown: onCardPointerDown } = usePaintSelect<string>({
+  cardSelector: ".dup-card",
+  dataAttr: "pickKey",
+  isBlocked: () => loading.value || !!opProgress.value,
+  has: (key) => picked.value.has(key),
+  set: setPickedKey,
+  parseId: (raw) => raw || null,
+});
 
 function splitPicked(books: DuplicateBook[]) {
   const library: number[] = [];
