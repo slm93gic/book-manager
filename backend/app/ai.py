@@ -223,3 +223,88 @@ def suggest_book_metadata(db: Database, book_id: int, settings_db: Database | No
     suggestion = normalize_suggestion(data, book)
     suggestion["model"] = model
     return suggestion
+
+
+def apply_ai_fix_batch(
+    db: Database,
+    book_ids: list[int],
+    settings_db: Database | None = None,
+    on_progress=None,
+    runner=None,
+) -> dict:
+    """批量调用 AI 匹配元数据，写入索引并回写主格式/OPF。"""
+    from .catalog import update_book
+
+    ids = [int(item) for item in book_ids]
+    if not ids:
+        raise ValueError("请先选择图书")
+    # 提前校验 AI 配置，避免任务一上来就整批失败
+    _resolve_credentials(settings_db or db)
+
+    updated = 0
+    written = 0
+    unchanged = 0
+    failed: list[dict] = []
+    stopped = False
+    total = len(ids)
+
+    def report(done: int) -> None:
+        if on_progress:
+            on_progress(
+                {
+                    "phase": "ai_fix",
+                    "done": done,
+                    "total": total,
+                    "updated": updated,
+                    "written": written,
+                    "failed": len(failed),
+                    "unchanged": unchanged,
+                }
+            )
+
+    report(0)
+    for index, book_id in enumerate(ids, start=1):
+        if runner is not None and runner.checkpoint() == "cancelled":
+            stopped = True
+            break
+        try:
+            suggestion = suggest_book_metadata(db, book_id, settings_db=settings_db)
+            payload = {
+                "title": suggestion.get("title") or "",
+                "authors": list(suggestion.get("authors") or []),
+                "tags": list(suggestion.get("tags") or []),
+                "series": suggestion.get("series") or "",
+                "series_index": suggestion.get("series_index") or "",
+                "publisher": suggestion.get("publisher") or "",
+                "isbn": suggestion.get("isbn") or "",
+                "description": suggestion.get("description") or "",
+                "lock_title": True,
+                "lock_authors": True,
+                "lock_tags": True,
+                "lock_series": True,
+            }
+            result = update_book(db, book_id, payload)
+        except ValueError as exc:
+            failed.append({"id": book_id, "error": str(exc)})
+            report(index)
+            continue
+        except Exception as exc:  # noqa: BLE001 - 单本失败不应中断整批
+            failed.append({"id": book_id, "error": str(exc)})
+            report(index)
+            continue
+        if result.get("meta_error"):
+            failed.append({"id": book_id, "error": result["meta_error"]})
+        elif result.get("meta_written") or result.get("opf_written"):
+            updated += 1
+            if result.get("meta_written"):
+                written += 1
+        else:
+            unchanged += 1
+        report(index)
+    return {
+        "updated": updated,
+        "written": written,
+        "unchanged": unchanged,
+        "failed": failed,
+        "stopped": stopped,
+    }

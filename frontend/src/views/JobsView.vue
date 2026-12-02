@@ -50,7 +50,7 @@ const pageSize = 10;
 const message = ref("");
 const loading = ref(false);
 const busy = ref(false);
-const names: Record<string, string> = { scan: "扫描", move: "移动", delete: "删除", rules: "整理", replace: "替换" };
+const names: Record<string, string> = { scan: "扫描", move: "移动", delete: "删除", rules: "整理", replace: "替换", ai_fix: "AI修正" };
 const labels: Record<string, string> = {
   queued: "排队中",
   running: "进行中",

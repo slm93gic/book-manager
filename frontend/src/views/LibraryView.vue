@@ -1,62 +1,65 @@
 <template>
   <section class="page" :class="{ focused: unclassified || organized }">
-    <header class="page-head">
-      <h1>{{ pageTitle }}</h1>
-    </header>
-    <div class="toolbar" :class="{ compact: unclassified || organized }">
-      <div class="toolbar-search">
-        <input class="search" v-model="q" :placeholder="searchPlaceholder" :disabled="blocked" @keyup.enter="load(1)" />
-        <select v-model="sort" aria-label="排序" :disabled="blocked" @change="changeSort">
-          <option value="name">文件名</option>
-          <option value="title">书名</option>
-          <option value="author">作者</option>
-          <option value="size">大小</option>
-          <option value="format">格式</option>
-          <option value="path">路径</option>
-          <option value="mtime">修改时间</option>
-          <option value="series">丛书</option>
-        </select>
-        <template v-if="!(unclassified || organized)">
-          <label class="check"><input type="checkbox" v-model="recursive" :disabled="blocked" /> 包含子目录</label>
-          <button class="ghost" :disabled="blocked" @click="load(1)">{{ listLoading ? "查询中…" : "查询" }}</button>
-        </template>
-      </div>
-      <div v-if="!(unclassified || organized)" class="toolbar-actions">
-        <button class="ghost" :disabled="blocked" @click="askFolder">{{ categoryShare ? `在 ${categoryShare} 下新建分类` : "在书库下新建分类" }}</button>
-        <button class="ghost" :disabled="blocked || !selectedFolder" @click="renameFolder">重命名</button>
-        <button class="ghost" :disabled="blocked || !selectedFolder" @click="markClassified">标为已分类</button>
-        <button class="danger" :disabled="blocked || !selectedFolder" @click="removeFolder">删除空目录</button>
-        <span class="spacer"></span>
-        <button class="primary" :disabled="blocked || !picked.size" @click="askMove">移动到…{{ picked.size ? `（${picked.size}）` : "" }}</button>
-        <button class="danger" :disabled="blocked || !picked.size" @click="removeBooks">删除所选</button>
-        <button class="danger" :disabled="!picked.size || !!opProgress" @click="renamePicked">批量重命名</button>
-        <button class="ghost" :disabled="blocked" @click="scan">{{ scanLabel }}</button>
-        <button class="danger" :disabled="blocked" @click="clearRecords">清空扫描记录</button>
-      </div>
-      <div v-else class="toolbar-actions">
-        <button class="primary" :disabled="blocked || !picked.size" @click="askMove">移动到…{{ picked.size ? `（${picked.size}）` : "" }}</button>
-        <button class="ghost" :disabled="blocked || !picked.size || !!opProgress" @click="askReplace">批量替换</button>
-        <button class="ghost" :disabled="!picked.size || !!opProgress" @click="renamePicked">批量重命名</button>
-        <button class="danger" :disabled="blocked || !picked.size" @click="removeBooks">删除所选</button>
-        <button
-          v-if="organized || unclassified"
-          type="button"
-          class="ghost tree-bulk-eye"
-          :class="{ off: organized ? allFoldersHidden : allTitleInitialsHidden }"
-          :title="(organized ? allFoldersHidden : allTitleInitialsHidden) ? '一键显示全部目录图书' : '一键隐藏全部目录图书'"
-          @click="organized ? toggleAllFolderVisibility() : toggleAllTitleInitialVisibility()"
-        >{{ (organized ? allFoldersHidden : allTitleInitialsHidden) ? "🙈" : "👁" }}</button>
-        <span class="muted picked-count">已选 {{ picked.size }} / {{ total }} 本</span>
-        <details ref="moreBox" class="more">
-          <summary class="ghost" :aria-disabled="blocked">更多</summary>
-          <div class="more-menu">
-            <button class="ghost" :disabled="blocked" @click="runMore(() => load(1))">{{ listLoading ? "查询中…" : "查询" }}</button>
-            <button class="ghost" :disabled="blocked || !selectedFolder" @click="runMore(renameFolder)">重命名</button>
-            <button class="danger" :disabled="blocked || !selectedFolder" @click="runMore(removeFolder)">清除空文件夹</button>
-            <button class="ghost" :disabled="blocked" @click="runMore(scan)">{{ scanLabel }}</button>
-            <button class="danger" :disabled="blocked" @click="runMore(clearRecords)">清空扫描记录</button>
-          </div>
-        </details>
+    <div class="browse-top" :class="{ sticky: unclassified || organized }">
+      <header class="page-head">
+        <h1>{{ pageTitle }}</h1>
+      </header>
+      <div class="toolbar" :class="{ compact: unclassified || organized }">
+        <div class="toolbar-search">
+          <input class="search" v-model="q" :placeholder="searchPlaceholder" :disabled="blocked" @keyup.enter="load(1)" />
+          <select v-model="sort" aria-label="排序" :disabled="blocked" @change="changeSort">
+            <option value="name">文件名</option>
+            <option value="title">书名</option>
+            <option value="author">作者</option>
+            <option value="size">大小</option>
+            <option value="format">格式</option>
+            <option value="path">路径</option>
+            <option value="mtime">修改时间</option>
+            <option value="series">丛书</option>
+          </select>
+          <template v-if="!(unclassified || organized)">
+            <label class="check"><input type="checkbox" v-model="recursive" :disabled="blocked" /> 包含子目录</label>
+            <button class="ghost" :disabled="blocked" @click="load(1)">{{ listLoading ? "查询中…" : "查询" }}</button>
+          </template>
+        </div>
+        <div v-if="!(unclassified || organized)" class="toolbar-actions">
+          <button class="ghost" :disabled="blocked" @click="askFolder">{{ categoryShare ? `在 ${categoryShare} 下新建分类` : "在书库下新建分类" }}</button>
+          <button class="ghost" :disabled="blocked || !selectedFolder" @click="renameFolder">重命名</button>
+          <button class="ghost" :disabled="blocked || !selectedFolder" @click="markClassified">标为已分类</button>
+          <button class="danger" :disabled="blocked || !selectedFolder" @click="removeFolder">删除空目录</button>
+          <span class="spacer"></span>
+          <button class="primary" :disabled="blocked || !picked.size" @click="askMove">移动到…{{ picked.size ? `（${picked.size}）` : "" }}</button>
+          <button class="danger" :disabled="blocked || !picked.size" @click="removeBooks">删除所选</button>
+          <button class="danger" :disabled="!picked.size || !!opProgress" @click="renamePicked">移除《》</button>
+          <button class="ghost" :disabled="blocked" @click="scan">{{ scanLabel }}</button>
+          <button class="danger" :disabled="blocked" @click="clearRecords">清空扫描记录</button>
+        </div>
+        <div v-else class="toolbar-actions">
+          <button class="primary" :disabled="blocked || !picked.size" @click="askMove">移动到…{{ picked.size ? `（${picked.size}）` : "" }}</button>
+          <button class="ghost" :disabled="blocked || !picked.size || !!opProgress" @click="askReplace">字符替换</button>
+          <button class="ghost" :disabled="!picked.size || !!opProgress" @click="renamePicked">移除《》</button>
+          <button class="ghost" :disabled="blocked || !picked.size || !!opProgress" @click="aiFixPicked">AI修正</button>
+          <button class="danger" :disabled="blocked || !picked.size" @click="removeBooks">删除所选</button>
+          <button
+            v-if="organized || unclassified"
+            type="button"
+            class="ghost tree-bulk-eye"
+            :class="{ off: organized ? allFoldersHidden : allTitleInitialsHidden }"
+            :title="(organized ? allFoldersHidden : allTitleInitialsHidden) ? '一键显示全部目录图书' : '一键隐藏全部目录图书'"
+            @click="organized ? toggleAllFolderVisibility() : toggleAllTitleInitialVisibility()"
+          >{{ (organized ? allFoldersHidden : allTitleInitialsHidden) ? "🙈" : "👁" }}</button>
+          <span class="muted picked-count">已选 {{ picked.size }} / {{ total }} 本</span>
+          <details ref="moreBox" class="more">
+            <summary class="ghost" :aria-disabled="blocked">更多</summary>
+            <div class="more-menu">
+              <button class="ghost" :disabled="blocked" @click="runMore(() => load(1))">{{ listLoading ? "查询中…" : "查询" }}</button>
+              <button class="ghost" :disabled="blocked || !selectedFolder" @click="runMore(renameFolder)">重命名</button>
+              <button class="danger" :disabled="blocked || !selectedFolder" @click="runMore(removeFolder)">清除空文件夹</button>
+              <button class="ghost" :disabled="blocked" @click="runMore(scan)">{{ scanLabel }}</button>
+              <button class="danger" :disabled="blocked" @click="runMore(clearRecords)">清空扫描记录</button>
+            </div>
+          </details>
+        </div>
       </div>
     </div>
     <p v-if="message" class="notice" :class="{ error }">{{ message }}</p>
@@ -971,7 +974,7 @@ async function confirmReplace() {
     });
     message.value = `正在替换 ${ids.length} 本${label}`;
     try {
-      const done = await waitJobProgress(job.id, "批量替换", "已替换", ids.length);
+      const done = await waitJobProgress(job.id, "字符替换", "已替换", ids.length);
       const progress = done.progress || {};
       const updated = Number(progress.updated || 0);
       const written = Number(progress.written || 0);
@@ -994,6 +997,48 @@ async function confirmReplace() {
       message.value = failed
         ? `已替换 ${updated} 本${label}，回写 ${written} 本，失败 ${failed} 本`
         : `已替换 ${updated} 本${label}，并回写 ${written} 本`;
+      error.value = failed > 0 || done.status === "failed";
+    } finally {
+      setOpProgress(null);
+    }
+  });
+  await load(page.value);
+}
+
+async function aiFixPicked() {
+  if (!picked.value.size || opProgress.value) return;
+  const ids = [...picked.value];
+  await act(async () => {
+    const job = await api<{ id: number }>(`/api/books/ai-fix?store=${store.value}`, {
+      method: "POST",
+      body: JSON.stringify({ book_ids: ids }),
+    });
+    message.value = `正在 AI 修正 ${ids.length} 本…`;
+    try {
+      const done = await waitJobProgress(job.id, "AI修正", "已修正", ids.length);
+      const progress = done.progress || {};
+      const updated = Number(progress.updated || 0);
+      const written = Number(progress.written || 0);
+      const failed = Number(progress.failed || 0);
+      const unchanged = Number(progress.unchanged || 0);
+      if (done.status === "cancelled") {
+        message.value = done.message || "AI修正已取消";
+        error.value = false;
+        return;
+      }
+      if (done.status === "failed" && !updated) {
+        message.value = done.message || "AI修正失败";
+        error.value = true;
+        return;
+      }
+      if (!updated && !failed) {
+        message.value = unchanged ? `AI 结果与现有信息一致，未改动 ${unchanged} 本` : "没有需要修正的图书";
+        error.value = false;
+        return;
+      }
+      message.value = failed
+        ? `已修正 ${updated} 本，回写 ${written} 本，失败 ${failed} 本`
+        : `已修正 ${updated} 本，并回写 ${written} 本`;
       error.value = failed > 0 || done.status === "failed";
     } finally {
       setOpProgress(null);
@@ -1087,7 +1132,7 @@ async function renamePicked() {
   );
   const updates: { id: number; title: string }[] = [];
   setOpProgress({
-    label: "批量重命名",
+    label: "移除《》",
     primaryLabel: "已改",
     done: 0,
     total: ids.length,
@@ -1096,7 +1141,7 @@ async function renamePicked() {
     failed: 0,
   });
   markRenaming(ids, true);
-  message.value = `正在批量重命名 ${ids.length} 本…`;
+  message.value = `正在移除《》 ${ids.length} 本…`;
   error.value = false;
   let cursor = 0;
   async function worker() {

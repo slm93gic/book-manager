@@ -374,6 +374,18 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
             request.query_params.get("store") or "library",
         )
 
+    @app.post("/api/books/ai-fix")
+    def ai_fix_books(body: DeleteBooksBody, request: Request):
+        if not body.book_ids:
+            raise HTTPException(400, "请先选择图书")
+        try:
+            return request.app.state.core.jobs.start_ai_fix(
+                body.book_ids,
+                request.query_params.get("store") or "library",
+            )
+        except RuntimeError as exc:
+            raise HTTPException(409, str(exc)) from exc
+
     @app.post("/api/books/tags")
     def edit_tags(body: EditTagsBody, request: Request):
         try:

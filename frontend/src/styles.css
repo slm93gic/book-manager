@@ -505,7 +505,20 @@ a { color: inherit; }
   background: currentColor;
   animation: pulse 1.2s ease infinite;
 }
+.browse-top { display: contents; }
+.browse-top.sticky {
+  display: block;
+  position: sticky;
+  top: 0;
+  z-index: 20;
+  margin: -12px -16px 8px;
+  padding: 12px 16px 8px;
+  background: linear-gradient(180deg, #f1f5f9 70%, rgba(241, 245, 249, 0.92) 100%);
+  backdrop-filter: blur(8px);
+  box-shadow: 0 10px 24px rgba(148, 163, 184, 0.18);
+}
 .page.focused .page-head { margin-bottom: 10px; }
+.browse-top.sticky .page-head { margin-bottom: 8px; }
 .page.focused h1 { font-size: 22px; }
 .toolbar, .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
 .toolbar {
@@ -521,12 +534,13 @@ a { color: inherit; }
   position: relative;
   z-index: 4;
 }
+.browse-top.sticky .toolbar.compact { margin-bottom: 0; }
 .toolbar.compact .toolbar-search { flex: 1; flex-wrap: nowrap; min-width: 0; }
 .toolbar.compact .search { min-width: 120px; flex: 1 1 160px; }
 .toolbar.compact .toolbar-actions { padding-top: 0; border-top: 0; flex: none; flex-wrap: nowrap; }
 .page.focused { padding: 12px 16px 20px; }
 .page.focused .list,
-.page.focused .tree { max-height: calc(100vh - 130px); }
+.page.focused .tree { max-height: calc(100vh - 160px); }
 .page.focused .books th { top: 0; }
 .picked-count { white-space: nowrap; }
 .more { position: relative; }
@@ -1254,6 +1268,10 @@ table.plain tr:last-child td { border-bottom: 0; }
   .page { padding: 12px 12px 20px; }
   .page.dup-page { padding-bottom: 84px; }
   .page.focused { padding: 8px 8px 16px; }
+  .browse-top.sticky {
+    margin: -8px -8px 8px;
+    padding: 8px 8px 8px;
+  }
   .detail-head { margin: 0 -16px 14px; padding: 14px 16px; border-radius: 16px 16px 0 0; }
   .page h1 { font-size: 22px; }
   .dup-head, .dup-actions, .job-banner, .job-meter, .pager, .toolbar, .toolbar-search, .toolbar-actions { flex-wrap: wrap; }

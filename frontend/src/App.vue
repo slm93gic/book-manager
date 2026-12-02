@@ -75,7 +75,7 @@ const labels: Record<string, string> = {
   interrupted: "已中断",
 };
 
-const names: Record<string, string> = { scan: "扫描", move: "移动", delete: "删除", rules: "整理", replace: "替换" };
+const names: Record<string, string> = { scan: "扫描", move: "移动", delete: "删除", rules: "整理", replace: "替换", ai_fix: "AI修正" };
 
 function percent(job: Job) {
   const done = Number(job.progress?.done);
